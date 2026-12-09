@@ -144,7 +144,7 @@ export function recordBaseline(session: InputSession, input: {
         return { ok: false, code: 'illegal-transition', message: '已经写过复盘，不能把复盘自评当作冷测。' };
     if (!(CAPTION_MODES as readonly string[]).includes(input.captionMode))
         return { ok: false, code: 'invalid-input', message: '字幕模式无效。' };
-    if (input.comprehension !== null && (input.comprehension < 0 || input.comprehension > 1))
+    if (input.comprehension !== null && (!Number.isFinite(input.comprehension) || input.comprehension < 0 || input.comprehension > 1))
         return { ok: false, code: 'invalid-input', message: '理解自评需在 0–100% 之间。' };
     const baseline: InputBaseline = {
         status: input.skipped ? 'skipped' : 'recorded',

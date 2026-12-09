@@ -63,6 +63,7 @@ export interface ChatRequest {
     jsonSchema?: Record<string, unknown>;
     schemaName?: string;
     maxOutputTokens?: number;
+    observeContent?: (content: string, finishReason: 'length' | 'stop' | 'other') => void;
 }
 const HINTS: Record<AIFailureCode, string> = {
     'missing-key': '还没有填密钥：在设置里填入服务商给的密钥（只保存在本机，不会进日志或备份）。',
@@ -296,6 +297,7 @@ async function attempt(cfg: AIProviderConfig, req: ChatRequest, mode: Exclude<St
                 }>).map(x => x?.text ?? '').join('')
                 : '';
         usage = readUsage(raw, req.system + req.user, content);
+        req.observeContent?.(content, choice?.finish_reason === 'length' ? 'length' : choice?.finish_reason === 'stop' ? 'stop' : 'other');
         if (choice?.finish_reason === 'length')
             throw new AIError({ code: 'invalid-response', message: '输出超过单次 token 上限。请缩短材料或调高单次输出上限。', hint: '', retryable: false, status: res.status });
         if (!content.trim())

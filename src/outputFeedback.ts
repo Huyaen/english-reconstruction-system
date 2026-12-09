@@ -4,9 +4,79 @@
 import type { OutputErrorSpan, OutputErrorType, OutputFeedback, OutputFeedbackScope, OutputMeaningBasis, OutputTaskSpec, OutputUpgrade } from './types.ts';
 import { countWords } from './outputTask.ts';
 import { LANGUAGE_ERROR_TYPES, spanIsGrounded } from './outputDiagnosis.ts';
+import { findWord } from './outputEvidence.ts';
 import { fnv1a } from './prompts/registry.ts';
 export function outputFeedbackRequestKey(attemptId: string, promptVersion: string, text: string): string {
     return `${attemptId}|${promptVersion}|${parseInt(fnv1a(text), 16).toString(36)}`;
+}
+/**
+ * 反馈的完整来源快照：缓存复用前必须和当前上下文逐项相同。
+ * 键（outputFeedbackRequestKey）只保证 attempt + 版本 + 原文，跨模块还在用；
+ * 任务/材料/目标变了但原文没变时，只有这份快照能拦住“张冠李戴”的旧反馈。
+ */
+export interface FeedbackProvenance {
+    attemptId: string;
+    promptVersion: string;
+    textHash: string;
+    taskId: string;
+    taskType: string;
+    sourceType: string;
+    sourceId: string;
+    goalHash: string;
+    scope: OutputFeedbackScope;
+    sourceProvenance: string;
+    targetWords: string[];
+    targetWordIds: string[];
+    targetGrammar: string[];
+    materialHash: string;
+}
+export function feedbackTextHash(text: string): string {
+    return fnv1a(String(text ?? ''));
+}
+export function buildFeedbackProvenance(input: {
+    attemptId: string;
+    text: string;
+    spec: OutputTaskSpec;
+    scope: OutputFeedbackScope;
+    sourceProvenance: string;
+    promptVersion: string;
+    targetWords?: string[];
+    targetWordIds?: string[];
+    materialText?: string;
+}): FeedbackProvenance {
+    const words = input.targetWords ?? input.spec.targetWords ?? [];
+    return {
+        attemptId: input.attemptId,
+        promptVersion: input.promptVersion,
+        textHash: feedbackTextHash(input.text),
+        taskId: String(input.spec.id ?? ''),
+        taskType: String(input.spec.taskType ?? ''),
+        sourceType: String(input.spec.sourceType ?? ''),
+        sourceId: String(input.spec.sourceId ?? ''),
+        goalHash: fnv1a(String(input.spec.communicationGoal ?? '')),
+        scope: input.scope,
+        sourceProvenance: input.sourceProvenance,
+        targetWords: [...new Set(words.map(w => String(w).trim().toLowerCase()).filter(Boolean))].sort(),
+        targetWordIds: [...new Set((input.targetWordIds ?? []).map(String).filter(Boolean))].sort(),
+        targetGrammar: [...new Set((input.spec.targetGrammar ?? []).map(String).filter(Boolean))].sort(),
+        materialHash: fnv1a(String(input.materialText ?? '')),
+    };
+}
+/** 逐项比较：返回不一致的字段名，空数组 = 完全一致 */
+export function feedbackProvenanceDiff(stored: FeedbackProvenance | null | undefined, current: FeedbackProvenance): string[] {
+    if (!stored)
+        return ['provenance'];
+    const keys: (keyof FeedbackProvenance)[] = ['attemptId', 'promptVersion', 'textHash', 'taskId', 'taskType', 'sourceType',
+        'sourceId', 'goalHash', 'scope', 'sourceProvenance', 'targetWords', 'targetWordIds', 'targetGrammar', 'materialHash'];
+    const bad: string[] = [];
+    for (const k of keys) {
+        const a = stored[k];
+        const b = current[k];
+        const same = Array.isArray(a) || Array.isArray(b) ? JSON.stringify(a ?? []) === JSON.stringify(b ?? []) : a === b;
+        if (!same)
+            bad.push(String(k));
+    }
+    return bad;
 }
 const ERROR_TYPES: OutputErrorType[] = ['tense', 'subject_verb_agreement', 'article', 'preposition', 'word_form', 'word_order', 'clause_structure', 'missing_subject', 'missing_predicate', 'vocabulary_choice', 'collocation', 'reference', 'coherence', 'meaning_ambiguity', 'other'];
 const SEVERITIES: OutputErrorSpan['severity'][] = ['blocking', 'major', 'minor', 'style'];
@@ -24,6 +94,13 @@ export interface FeedbackContext {
     grammarConceptIds?: string[];
     /** 允许关联的目标词（小写英文即可；没有就传空） */
     targetWords?: string[];
+    /**
+     * 目标词的稳定 id（可选）。
+     * 调用方手里通常只有 id；模型看到的是英文词，回填时两种都合法，
+     * 所以校验必须同时接受 targetWords（英文）与 targetWordIds（id），
+     * 否则会把正确的回填当成越界。
+     */
+    targetWordIds?: string[];
 }
 export type FeedbackCheck = {
     ok: true;
@@ -46,17 +123,30 @@ function arr(v: unknown): unknown[] {
 function num(v: unknown): number | null {
     return typeof v === 'number' && Number.isFinite(v) ? v : null;
 }
-function checkSpan(raw: unknown, text: string, i: number, issues: string[], ctx: FeedbackContext): OutputErrorSpan | null {
+/** 白名单是英文名还是 id：两种都算（旧调用方只给英文名，新调用方给 id） */
+export function hasWordWhitelist(ctx: Pick<FeedbackContext, 'targetWords' | 'targetWordIds'>): boolean {
+    return (ctx.targetWords?.length ?? 0) > 0 || (ctx.targetWordIds?.length ?? 0) > 0;
+}
+/** 模型回填的目标词可以是英文词或 id；大小写不敏感 */
+export function matchesTargetWord(token: string, ctx: Pick<FeedbackContext, 'targetWords' | 'targetWordIds'>): boolean {
+    const t = String(token ?? '').trim().toLowerCase();
+    if (!t)
+        return false;
+    const names = (ctx.targetWords ?? []).map(w => String(w).trim().toLowerCase());
+    const ids = (ctx.targetWordIds ?? []).map(w => String(w).trim().toLowerCase());
+    return names.includes(t) || ids.includes(t);
+}
+function checkSpan(raw: unknown, text: string, field: string, issues: string[], ctx: FeedbackContext): OutputErrorSpan | null {
     if (!isObj(raw)) {
-        issues.push(`corrections[${i}] 不是对象`);
+        issues.push(`${field} 不是对象`);
         return null;
     }
     const type = str(raw.type) as OutputErrorType;
     if (!ERROR_TYPES.includes(type))
-        issues.push(`corrections[${i}].type 不在允许的错误分类中`);
+        issues.push(`${field}.type 不在允许的错误分类中`);
     const severity = str(raw.severity) as OutputErrorSpan['severity'];
     if (!SEVERITIES.includes(severity))
-        issues.push(`corrections[${i}].severity 必须是 blocking/major/minor/style`);
+        issues.push(`${field}.severity 必须是 blocking/major/minor/style`);
     const original = str(raw.original);
     const proposed = typeof raw.proposed === 'string' ? raw.proposed : '';
     const start = num(raw.start);
@@ -64,25 +154,25 @@ function checkSpan(raw: unknown, text: string, i: number, issues: string[], ctx:
     const explanation = str(raw.explanation);
     const confidence = num(raw.confidence);
     if (!original)
-        issues.push(`corrections[${i}].original 不能为空`);
+        issues.push(`${field}.original 不能为空`);
     if (!explanation || explanation.length < 6)
-        issues.push(`corrections[${i}].explanation 太短，必须解释"为什么"`);
+        issues.push(`${field}.explanation 太短，必须解释"为什么"`);
     if (confidence === null || confidence < 0 || confidence > 1)
-        issues.push(`corrections[${i}].confidence 必须在 0–1`);
+        issues.push(`${field}.confidence 必须在 0–1`);
     if (start === null || end === null) {
-        issues.push(`corrections[${i}] 缺少 start/end`);
+        issues.push(`${field}.start/end 缺少有效位置`);
         return null;
     }
     const span = { start, end, original };
     if (!spanIsGrounded(text, span)) {
-        issues.push(`corrections[${i}] 的原文位置不成立：模型必须引用真实存在的文本片段`);
+        issues.push(`${field}.original 或 start/end 的原文位置不成立：模型必须引用真实存在的文本片段`);
         return null;
     }
     if (proposed === original)
-        issues.push(`corrections[${i}] 的建议与原文相同`);
+        issues.push(`${field}.proposed 的建议与原文相同`);
     const grammarConceptId = raw.grammarConceptId === undefined || raw.grammarConceptId === null ? null : str(raw.grammarConceptId);
     if (grammarConceptId && ctx.grammarConceptIds && !ctx.grammarConceptIds.includes(grammarConceptId))
-        issues.push(`corrections[${i}].grammarConceptId 引用了不存在的语法概念`);
+        issues.push(`${field}.grammarConceptId 引用了不存在的语法概念`);
     const targetWordId = raw.targetWordId === undefined || raw.targetWordId === null ? null : str(raw.targetWordId);
     return { type, original, proposed, start, end, explanation, severity, confidence: confidence ?? 0, grammarConceptId, targetWordId };
 }
@@ -97,8 +187,8 @@ function checkUpgrade(raw: unknown, text: string, issues: string[]): OutputUpgra
     const suggested = str(raw.suggested);
     const why = str(raw.why);
     const changes = arr(raw.changes).map(str).filter(Boolean);
-    const newGrammar = arr(raw.newGrammar).map(str).filter(Boolean).slice(0, 1);
-    const newWords = arr(raw.newWords).map(str).filter(Boolean).slice(0, 2);
+    const newGrammar = arr(raw.newGrammar).map(str).filter(Boolean);
+    const newWords = arr(raw.newWords).map(str).filter(Boolean);
     if (!original || !text.includes(original))
         issues.push('upgrade.original 必须是用户原文中真实存在的句子');
     if (!suggested)
@@ -111,9 +201,9 @@ function checkUpgrade(raw: unknown, text: string, issues: string[]): OutputUpgra
         if (after > before * 2 + 8)
             issues.push('upgrade 一次跳级太多：只允许提升一个主要难度维度，且用户必须能看懂');
         if (newGrammar.length > 1)
-            issues.push('upgrade 最多引入一个新语法点');
+            issues.push('upgrade.newGrammar 最多引入一个新语法点');
         if (newWords.length > 2)
-            issues.push('upgrade 最多引入两个新词');
+            issues.push('upgrade.newWords 最多引入两个新词');
     }
     const singleDimension = raw.singleDimension === true;
     if (!singleDimension)
@@ -121,7 +211,7 @@ function checkUpgrade(raw: unknown, text: string, issues: string[]): OutputUpgra
     return { original, suggested, why, changes, newGrammar, newWords, singleDimension };
 }
 /** 结构化校验 + 语义/引用的硬约束 */
-export function validateOutputFeedback(value: unknown, ctx: FeedbackContext): FeedbackCheck {
+export function validateOutputFeedback(value: unknown, ctx: FeedbackContext, options?: { deriveCorrectionFlag: boolean }): FeedbackCheck {
     if (!isObj(value))
         return { ok: false, issues: ['反馈不是 JSON 对象'] };
     const issues: string[] = [];
@@ -141,13 +231,8 @@ export function validateOutputFeedback(value: unknown, ctx: FeedbackContext): Fe
     const feedbackScope = str(value.feedbackScope) as OutputFeedbackScope;
     if (!SCOPES.includes(feedbackScope))
         issues.push('feedbackScope 不合法');
-    else if (feedbackScope !== ctx.scope) {
-        // 没有可靠材料内容时必须 language_only：这是安全边界，不是风格建议
-        if (ctx.scope === 'language_only')
-            issues.push('没有可靠材料内容时 feedbackScope 必须是 language_only');
-        else
-            warnings.push(`feedbackScope=${feedbackScope}，上下文期望 ${ctx.scope}`);
-    }
+    else if (feedbackScope !== ctx.scope)
+        issues.push(`feedbackScope 必须与请求的 ${ctx.scope} 一致`);
     const promptVersion = str(value.promptVersion);
     if (!promptVersion)
         issues.push('promptVersion 不能为空');
@@ -157,13 +242,13 @@ export function validateOutputFeedback(value: unknown, ctx: FeedbackContext): Fe
     const rawCorrections = arr(value.corrections);
     const priorityIssues: OutputErrorSpan[] = [];
     rawIssues.forEach((x, i) => {
-        const s = checkSpan(x, ctx.text, i, issues, ctx);
+        const s = checkSpan(x, ctx.text, `priorityIssues[${i}]`, issues, ctx);
         if (s)
             priorityIssues.push(s);
     });
     const corrections: OutputErrorSpan[] = [];
     rawCorrections.forEach((x, i) => {
-        const s = checkSpan(x, ctx.text, i, issues, ctx);
+        const s = checkSpan(x, ctx.text, `corrections[${i}]`, issues, ctx);
         if (s)
             corrections.push(s);
     });
@@ -176,10 +261,16 @@ export function validateOutputFeedback(value: unknown, ctx: FeedbackContext): Fe
         issues.push('strengths 至少给一条具体做对的地方');
     const upgrade = checkUpgrade(value.upgrade, ctx.text, issues);
     const grammarConceptIds = arr(value.grammarConceptIds).map(str).filter(Boolean).slice(0, 6);
-    for (const id of grammarConceptIds)
+    for (const [i, id] of grammarConceptIds.entries())
         if (ctx.grammarConceptIds && !ctx.grammarConceptIds.includes(id))
-            issues.push(`grammarConceptIds 引用了不存在的概念：${id}`);
+            issues.push(`grammarConceptIds[${i}] 引用了不存在的概念`);
     const targetWordIds = arr(value.targetWordIds).map(str).filter(Boolean).slice(0, 8);
+    const attemptedTargets = (ctx.targetWords ?? []).filter(word => findWord(ctx.text, word));
+    if (value.confirmedTargetWords !== undefined && (!Array.isArray(value.confirmedTargetWords)
+        || value.confirmedTargetWords.length > 8 || value.confirmedTargetWords.some(word => typeof word !== 'string')))
+        issues.push('confirmedTargetWords 必须是最多 8 个目标词组成的数组');
+    const confirmations = new Set(arr(value.confirmedTargetWords).slice(0, 8).map(word => str(word).toLowerCase()));
+    const confirmedTargetWords = attemptedTargets.filter(word => confirmations.has(word.toLowerCase()));
     const nextPractice = str(value.nextPractice);
     if (!nextPractice)
         issues.push('nextPractice 必须给一个可执行的下一步');
@@ -188,18 +279,20 @@ export function validateOutputFeedback(value: unknown, ctx: FeedbackContext): Fe
         warnings.push('缺少 uncertainty：模型应说明自己不确定的地方');
     const all = [...priorityIssues, ...corrections];
     const hasSerious = all.some(s => s.severity === 'blocking' || s.severity === 'major');
-    const noCorrectionNeeded = value.noCorrectionNeeded === true;
+    const noCorrectionNeeded = options?.deriveCorrectionFlag
+        ? all.every(span => span.severity === 'style')
+        : value.noCorrectionNeeded === true;
     if (noCorrectionNeeded && hasSerious)
         issues.push('noCorrectionNeeded=true 但存在 blocking/major 问题，自相矛盾');
     if (!noCorrectionNeeded && all.length === 0)
         warnings.push('没有给出任何问题，却也没有声明 noCorrectionNeeded');
     // 语言范围之外的事实判断：只有 content_checked 才允许
     const claim = `${strengths.join(' ')} ${str(value.meaningBasis)} ${str(value.uncertainty)}`;
-    if (ctx.scope === 'language_only' && /(事实|内容)(完全)?(正确|准确)|accurately (summari[sz]ed|describes)|factually correct/i.test(claim))
-        issues.push('language_only 反馈不能宣称用户对材料内容的理解"事实正确"');
-    // targetWordIds 必须真实存在（调用方给的白名单）
+    if (ctx.scope !== 'content_checked' && /(事实|内容)(完全)?(正确|准确)|accurately (summari[sz]ed|describes)|factually correct/i.test(claim))
+        issues.push('feedbackScope 禁止宣称用户对材料内容的理解"事实正确"');
+    // targetWordIds 必须真实存在：白名单里可能是英文名、id 或两者都有
     for (const id of targetWordIds)
-        if (ctx.targetWords && ctx.targetWords.length && !ctx.targetWords.includes(id) && !/^w_/.test(id))
+        if (hasWordWhitelist(ctx) && !matchesTargetWord(id, ctx) && !/^w_/.test(id))
             warnings.push(`targetWordIds 中的 ${id} 不在本次目标词内`);
     if (issues.length)
         return { ok: false, issues, partial: value };
@@ -216,6 +309,7 @@ export function validateOutputFeedback(value: unknown, ctx: FeedbackContext): Fe
             corrections,
             grammarConceptIds,
             targetWordIds,
+            confirmedTargetWords,
             upgrade,
             nextPractice,
             feedbackScope,
@@ -257,18 +351,22 @@ export interface GateResult {
 export function qualityGate(feedback: OutputFeedback, ctx: FeedbackContext): GateResult {
     const issues: string[] = [];
     const warnings: string[] = [];
-    for (const s of [...feedback.priorityIssues, ...feedback.corrections]) {
-        if (!LANGUAGE_ERROR_TYPES.has(s.type))
-            issues.push(`未知错误类型：${s.type}`);
-        if (!spanIsGrounded(ctx.text, s))
-            issues.push('反馈引用了原文中不存在的片段');
+    for (const field of ['priorityIssues', 'corrections'] as const) {
+        for (const [i, span] of feedback[field].entries()) {
+            if (!LANGUAGE_ERROR_TYPES.has(span.type))
+                issues.push(`${field}[${i}].type 不受支持`);
+            if (!spanIsGrounded(ctx.text, span))
+                issues.push(`${field}[${i}].original 引用了原文中不存在的片段`);
+        }
     }
     if (feedback.feedbackScope === 'language_only' && feedback.upgrade && /more (sophisticated|advanced|complex)/i.test(feedback.upgrade.why))
         warnings.push('升级建议在 language_only 范围内应解释"为什么更清楚"，而不是"更高级"');
-    if (feedback.meaningAssessment === 'delivered' && feedback.meaningBasis === 'ai_estimated' && feedback.meaningConfidence > 0.7)
-        issues.push('AI 估计的理解不能给出过高置信度');
+    if (feedback.meaningBasis === 'ai_estimated' && feedback.meaningConfidence > 0.7)
+        issues.push('meaningConfidence：AI 估计的理解不能给出过高置信度');
+    if (feedback.meaningBasis === 'verified' || (feedback.meaningBasis === 'supported_by_source' && ctx.scope !== 'content_checked'))
+        issues.push('meaningBasis：反馈的证据超出了本次材料核对范围');
     if (feedback.noCorrectionNeeded && feedback.corrections.some(s => s.severity === 'major'))
-        issues.push('声明无需修改却存在主要问题');
+        issues.push('noCorrectionNeeded：声明无需修改却存在主要问题');
     return { ok: issues.length === 0, issues, warnings };
 }
 /** 逐条修改建议的可读标题（UI 用） */

@@ -3,8 +3,10 @@
 //  - 只统计 unit.startedAt 之后、且与单元目标/材料真实关联的记录；
 //  - 生成材料、预览、纯阅读曝光都不算独立掌握证据；
 //  - 独立回忆 = 用户在本单元期间对目标词的正确答案（非 timeout / unknown）。
-import type { Data, MiniUnit, ReadingSession, UnitEvidenceRef, UnitEvidenceSummary } from './types.ts';
-import { completedDays } from './miniUnit.ts';
+import type { Data, MiniUnit, OutputAttempt, Passage, ReadingSession, UnitEvidenceRef, UnitEvidenceSummary } from './types.ts';
+import { completedDays, dayKind } from './miniUnit.ts';
+import { isAuthenticAnchor, topicKeyOf } from './miniUnitSelection.ts';
+import { isIndependentEvidence } from './outputEvidence.ts';
 const after = (at: number | undefined, since: number) => typeof at === 'number' && at >= since;
 export function collectUnitEvidence(data: Data, unit: MiniUnit): UnitEvidenceSummary {
     const since = unit.startedAt || unit.createdAt || 0;
@@ -114,7 +116,7 @@ export function collectUnitEvidence(data: Data, unit: MiniUnit): UnitEvidenceSum
     // Phase 9：关联到本单元的表达记录。只作为"看过/写过"的证据，不自动推进学习日或完成单元。
     const unitOutputs = (data.outputAttempts ?? []).filter(a => a.miniUnitId === unit.id && a.status === 'completed' && after(a.completedAt ?? a.createdAt, since));
     const outputAttempts = unitOutputs.map(a => a.id);
-    const outputIndependent = unitOutputs.filter(a => (a.productiveEvidence ?? []).some(e => e.independent && !e.copied)).length;
+    const outputIndependent = unitOutputs.filter(a => (a.productiveEvidence ?? []).some(e => isIndependentEvidence(e))).length;
     for (const a of unitOutputs)
         refs.push({ kind: 'output', id: a.id, at: a.completedAt ?? a.createdAt, note: '写作记录（不自动算完成学习日）' });
     const mediaMinutes = Math.round(media.reduce((n, s) => n + (s.reportedWatchedMinutes ?? 0), 0));
@@ -181,6 +183,15 @@ export function dayEvidenceIds(data: Data, unit: MiniUnit, day: number): string[
         if (g.at >= since && unit.targetGrammar.includes(g.conceptId))
             ids.push(g.id);
     }
+    // Day 3 是迁移日：真实新材料 + 独立完成的阅读会话才算数（同一份材料只认一次）
+    if (dayKind(day) === 'transfer') {
+        const transfer = dayTransferEvidence(data, unit, day);
+        if (transfer)
+            ids.push(transfer.session.id);
+        // 真正完成、写进了目标词独立产出证据的单元表达记录；空壳“完成”不算
+        for (const a of meaningfulUnitOutputs(data, unit, since))
+            ids.push(a.id);
+    }
     return [...new Set(ids)];
 }
 /** 某个学习日的起点：上一学习日完成的时刻；没有则用 startedAt */
@@ -190,6 +201,95 @@ function dayStartSince(data: Data, unit: MiniUnit, day: number): number {
     if (prev)
         return prev.at;
     return unit.startedAt || unit.createdAt || 0;
+}
+/** 单元一天的起点（给 Day 3 迁移判定复用；不改变旧口径） */
+export function dayWindowStart(data: Data, unit: MiniUnit, day: number): number {
+    return dayStartSince(data, unit, day);
+}
+export interface DayTransferCandidate {
+    session: ReadingSession;
+    passage: Passage;
+    at: number;
+    comprehension: number | null;
+    /** 这次会话里真的用过帮助（提示/辅助作答） */
+    helped: boolean;
+    independent: boolean;
+}
+/** 阅读会话是否真的读完（旧记录没有 detail 时不算完成，不替它下结论） */
+export function isCompletedReadingSession(session: ReadingSession): boolean {
+    return session.detail?.state === 'completed' || session.detail?.stage === 'completed';
+}
+/** 这次阅读是否用过帮助：帮助记录或辅助作答任一存在就算用过 */
+export function readingSessionHelped(session: ReadingSession): boolean {
+    if ((session.detail?.helps?.length ?? 0) > 0)
+        return true;
+    return (session.detail?.comprehension ?? []).some(c => c.assisted === true);
+}
+/** 会话完成时的理解度（优先最近一次重读自评，其余退回平表字段） */
+export function readingSessionComprehension(session: ReadingSession): number | null {
+    const reread = (session.detail?.evidence ?? []).filter(e => e.type === 'reread-result');
+    const latest = reread.length ? reread[reread.length - 1] : null;
+    if (typeof latest?.value === 'number')
+        return latest.value;
+    return session.secondPassComprehension ?? session.firstPassComprehension ?? null;
+}
+/**
+ * Day 3 的真实迁移候选：只算“本学习日窗口内 + 已完成 + 新的同主题真实材料”。
+ * 与 transferCandidates 同口径（同主题、真实、内容不同），另外要求真的读完。
+ */
+export function dayTransferCandidates(data: Data, unit: MiniUnit, day = 3): DayTransferCandidate[] {
+    if (dayKind(day) !== 'transfer')
+        return [];
+    const since = dayStartSince(data, unit, day);
+    const anchor = data.passages.find(p => p.id === unit.anchorMaterialId);
+    const topicKey = anchor ? topicKeyOf(anchor) : '';
+    const anchorTopic = (anchor?.topic ?? '').toLowerCase();
+    const anchorHash = anchor ? (anchor.contentHash ?? anchor.id) : '';
+    const used = new Set(unit.linkedPassageIds ?? []);
+    const out: DayTransferCandidate[] = [];
+    for (const s of data.readingSessions) {
+        if (!(s.at >= since))
+            continue;
+        if (s.passageId === unit.anchorMaterialId)
+            continue;
+        // 之前的学习日已经用过的材料不是“新材料”
+        if (used.has(s.passageId))
+            continue;
+        const passage = data.passages.find(p => p.id === s.passageId);
+        if (!passage || !isAuthenticAnchor(passage))
+            continue;
+        const sameTopic = !topicKey || topicKeyOf(passage) === topicKey || (passage.topic ?? '').toLowerCase() === anchorTopic;
+        if (!sameTopic)
+            continue;
+        if ((passage.contentHash ?? passage.id) === anchorHash)
+            continue;
+        if (!isCompletedReadingSession(s))
+            continue;
+        const helped = readingSessionHelped(s);
+        out.push({ session: s, passage, at: s.at, comprehension: readingSessionComprehension(s), helped, independent: !helped });
+    }
+    return out.sort((a, b) => a.at - b.at || a.session.id.localeCompare(b.session.id));
+}
+/** Day 3 只认一个真实来源：优先独立完成的那次，其次最早的完成记录 */
+export function dayTransferEvidence(data: Data, unit: MiniUnit, day = 3): DayTransferCandidate | null {
+    const rows = dayTransferCandidates(data, unit, day);
+    return rows.find(r => r.independent) ?? rows[0] ?? null;
+}
+/** 单元表达记录的真实文本（先看最终稿，再看初稿） */
+export function outputTextOf(attempt: OutputAttempt): string {
+    return String(attempt.finalText || attempt.revisionText || attempt.originalText || attempt.draftText || '').trim();
+}
+/**
+ * Day 3 上“有意义且独立”的单元表达记录：
+ * 已完成 + 有真实文本 + 至少一条目标词的独立（非照抄、非辅助）产出证据。
+ * 只作为当天的真实活动证据，不写 mastery，也不替代阅读理解。
+ */
+export function meaningfulUnitOutputs(data: Data, unit: MiniUnit, since: number): OutputAttempt[] {
+    return (data.outputAttempts ?? []).filter(a => a.miniUnitId === unit.id
+        && a.status === 'completed'
+        && (a.completedAt ?? a.createdAt) >= since
+        && !!outputTextOf(a)
+        && (a.productiveEvidence ?? []).some(e => isIndependentEvidence(e)));
 }
 export function completedDayCount(unit: MiniUnit): number {
     return completedDays(unit).length;

@@ -75,7 +75,7 @@ export function inputHubPage(input: HubInput): string {
         <label>主题（自由文本）<input id="input-topic" placeholder="例如：罗马史 / CS2 / 天文 / 分形几何" maxlength="60"></label>
         <label>时长（分钟，0 = 不知道）<input id="input-duration" type="number" min="0" max="600" value="0"></label>
         <label>语言<select id="input-language"><option value="en">英语</option><option value="zh">中文</option><option value="other">其他</option></select></label>
-        <label>类型<select id="input-content-type">${[['', '自动判断'], ['youtube', 'YouTube'], ['bilibili', 'Bilibili'], ['online_video', '在线视频'], ['documentary', '纪录片'], ['esports', '电竞'], ['game_content', '游戏内容'], ['series_clip', '剧集片段'], ['article', '文章'], ['other', '其他']].map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}</select></label>
+        <label>类型<select id="input-content-type">${[['', '自动判断'], ['youtube', 'YouTube'], ['bilibili', 'Bilibili'], ['online_video', '在线视频'], ['audio', '音频'], ['documentary', '纪录片'], ['esports', '电竞'], ['game_content', '游戏内容'], ['series_clip', '剧集片段'], ['article', '文章'], ['other', '其他']].map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}</select></label>
       </div>
       <p class="muted">只保存链接与你自己填写的信息：不抓取视频、不猜字幕/时长/语言。标题和时长都可以之后改。</p>
       <button class="primary" data-input-add>加入材料库</button>
@@ -86,7 +86,7 @@ export function inputHubPage(input: HubInput): string {
         <input id="input-search" placeholder="搜索标题/主题/备注" value="${esc(input.filter.search)}">
         <select id="input-status" aria-label="按状态筛选"><option value="all">全部状态</option>${['saved', 'used', 'archived'].map(v => `<option value="${v}" ${input.filter.status === v ? 'selected' : ''}>${INPUT_STATUS_TEXT[v]}</option>`).join('')}</select>
         <select id="input-captions"><option value="any">全部字幕状态</option>${[['has', '有字幕'], ['none', '明确无字幕'], ['unknown', '未知']].map(([v, t]) => `<option value="${v}" ${input.filter.captions === v ? 'selected' : ''}>${t}</option>`).join('')}</select>
-        <select id="input-type" aria-label="按类型筛选"><option value="all">全部类型</option>${['youtube', 'bilibili', 'article', 'documentary', 'esports', 'game_content', 'series_clip', 'online_video', 'other'].map(v => `<option value="${v}" ${input.filter.contentType === v ? 'selected' : ''}>${INPUT_TYPE_TEXT[v]}</option>`).join('')}</select>
+        <select id="input-type" aria-label="按类型筛选"><option value="all">全部类型</option>${['youtube', 'bilibili', 'article', 'audio', 'documentary', 'esports', 'game_content', 'series_clip', 'online_video', 'other'].map(v => `<option value="${v}" ${input.filter.contentType === v ? 'selected' : ''}>${INPUT_TYPE_TEXT[v]}</option>`).join('')}</select>
       </div>
       <div class="library-list">${libRows}</div>
     </section>
@@ -110,6 +110,8 @@ export interface SessionPageInput {
 }
 export function inputSessionPage(input: SessionPageInput): string {
     const s = input.session;
+    const action = input.source?.contentType === 'audio' || /\.(?:mp3|ogg|oga|wav|m4a|aac|flac|opus)(?:$|[?#])/i.test(s.url) ? '收听'
+        : input.source?.contentType === 'article' || input.source?.kind === 'article' ? '阅读' : '观看';
     const status = s.status ?? 'created';
     const refl = s.reflection;
     const baseline = s.baseline;
@@ -119,7 +121,7 @@ export function inputSessionPage(input: SessionPageInput): string {
       <button class="secondary" data-input-back>返回材料库</button></div>
     <section class="panel" id="input-playback">
       <div class="actions">
-        <a class="button primary" href="${esc(s.url)}" target="_blank" rel="noopener noreferrer" data-input-external>在外部打开并观看</a>
+        <a class="button primary" href="${esc(s.url)}" target="_blank" rel="noopener noreferrer" data-input-external>在外部打开并${action}</a>
         <button class="secondary" data-input-mark-open>我已打开</button>
         ${status === 'active' ? '<button class="secondary" data-session-pause>暂停</button>' : status === 'paused' ? '<button class="secondary" data-session-resume>继续</button>' : ''}
         ${status !== 'completed' && status !== 'abandoned' ? '<button class="text-button danger-text" data-session-abandon>放弃这次</button>' : ''}
@@ -132,12 +134,12 @@ export function inputSessionPage(input: SessionPageInput): string {
       <p class="muted">先看 1–2 分钟真实视频，再填写。可以跳过；跳过就记为“没有基线”，不会拿看完之后的感受倒填。</p>
       <div class="form-grid">
         <label>字幕模式<select id="baseline-caption">${captionOptions(baseline?.captionMode ?? 'none')}</select></label>
-        <label>大概听懂（%）<input id="baseline-comprehension" type="number" min="0" max="100" value="40"></label>
+        <label>大概听懂（%）<input id="baseline-comprehension" type="number" min="0" max="100" placeholder="可留空"></label>
         <label>实际观看（分钟）<input id="baseline-minutes" type="number" min="0" max="600" value="2"></label>
         <label>最大障碍<input id="baseline-blocker" placeholder="例如：语速 / 连读 / 词不认识" maxlength="200"></label>
       </div>
       <div class="actions"><button class="primary" data-baseline-save>保存冷测</button><button class="text-button" data-baseline-skip>跳过冷测</button></div>
-    </section>` : `<section class="panel"><b>冷测</b><p class="muted">${baseline.status === 'recorded' ? `已记录：听懂约 ${Math.round((baseline.comprehension ?? 0) * 100)}%（${CAPTION_MODE_TEXT[baseline.captionMode ?? 'none'] ?? '字幕未知'}）` : '已跳过（没测过）'} · ${date(baseline.at)}</p></section>`}
+    </section>` : `<section class="panel"><b>冷测</b><p class="muted">${baseline.status === 'recorded' ? `已记录：${baseline.comprehension == null ? '未填写理解自评' : `听懂约 ${Math.round(baseline.comprehension * 100)}%`}（${CAPTION_MODE_TEXT[baseline.captionMode ?? 'none'] ?? '字幕未知'}）` : '已跳过（没测过）'} · ${date(baseline.at)}</p></section>`}
     <section class="panel">
       <div class="section-title">复盘</div>
       <p class="muted">${esc(input.captionCaveat)}</p>
@@ -146,7 +148,7 @@ export function inputSessionPage(input: SessionPageInput): string {
       </div>
       <div class="form-grid">
         <label>字幕模式<select id="refl-caption">${captionOptions(refl?.captionMode ?? s.captionMode ?? 'none')}</select></label>
-        <label>理解自评（%）<input id="refl-comprehension" type="number" min="0" max="100" value="${Math.round((refl?.comprehension ?? 0.6) * 100)}"></label>
+        <label>理解自评（%）<input id="refl-comprehension" type="number" min="0" max="100" value="${refl?.comprehension == null ? '' : Math.round(refl.comprehension * 100)}" placeholder="可留空"></label>
         <label>自报观看时长（分钟）<input id="refl-watched" type="number" min="0" max="600" value="${s.reportedWatchedMinutes ?? ''}" placeholder="你实际看了多久"></label>
         <label>备注<input id="refl-notes" value="${esc(refl?.notes ?? '')}" maxlength="1000" placeholder="哪里没听懂"></label>
       </div>

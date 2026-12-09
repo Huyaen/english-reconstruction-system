@@ -33,12 +33,13 @@ test('目标词匹配按词边界，ha 不会命中 hashtag', () => {
     assert.equal(findWord('#aqueduct', 'aqueduct'), null);
 });
 test('独立正确产出有正证据；照抄/辅助不产生掌握', () => {
-    const independent = extractProductiveEvidence({ attemptId: 'oa1', text: 'The aqueduct carried water.', words, independence: { independent: true, dependence: 0, copied: false, assisted: false, reason: 'no hints' }, feedback: fb(), now: NOW });
+    const independent = extractProductiveEvidence({ attemptId: 'oa1', text: 'The aqueduct carried water.', words, independence: { independent: true, dependence: 0, copied: false, assisted: false, reason: 'no hints' }, feedback: fb({ confirmedTargetWords: ['aqueduct'] }), now: NOW });
     assert.equal(independent.length, 2);
     const aqueduct = independent.find(e => e.wordId === 'w1')!;
     assert.equal(aqueduct.independent, true);
     assert.ok(productiveDelta(aqueduct) > 0);
     assert.equal(isIndependentEvidence(aqueduct), true);
+    assert.equal(independent.find(e => e.wordId === 'w2')?.correctness, 'questionable', '反馈未确认 carry，不能凭词形出现计为正确');
     const copied = extractProductiveEvidence({ attemptId: 'oa2', text: 'The aqueduct carried water.', words, independence: { independent: false, dependence: 1, copied: true, assisted: false, reason: 'model answer' }, feedback: null, now: NOW });
     assert.equal(copied.every(e => e.copied && productiveDelta(e) === 0), true);
     assert.equal(copied.every(e => e.correctness === 'questionable'), true, '照抄时无法判断是否真的会');

@@ -14,11 +14,15 @@ import { priority, validNewWordGoal } from './core.ts';
 import { buildNewWordQueue, recommendedNewWordCount } from './pools.ts';
 import { isUnseen, recallEligible } from './evidence.ts';
 import type { SentenceRecord } from './types.ts';
-import { SENTENCE_TASK_LABELS, planSentenceTasks, type SentencePlanInput, type SentenceTaskDescriptor, type SentenceTaskKind } from './sentenceSelection.ts';
+import { SENTENCE_TASK_LABELS, planSentenceTasks, selectSentenceBatch, type SentencePlanInput, type SentenceTaskDescriptor, type SentenceTaskKind } from './sentenceSelection.ts';
 import { planOutputTask } from './outputPlanner.ts';
 import { applyDiagnosticFocus } from './diagnosticsPlanner.ts';
 import type { OutputTaskSpec } from './types.ts';
-import { planReadingTasks, readingUnavailableReason, type ReadingTaskDescriptor } from './readingPlanner.ts';
+import { hasShortEnoughPassage, planReadingTasks, readingUnavailableReason, type ReadingTaskDescriptor } from './readingPlanner.ts';
+import { buildPlanFocus, seedFocusWords, syncFocusWords } from './planFocus.ts';
+import { observedWordForms } from './textMatch.ts';
+import { nextDay } from './miniUnit.ts';
+import { transferCandidates } from './miniUnitSelection.ts';
 export const PLANNER_CONFIG = {
     minutesPerDueWord: 0.35,
     minutesPerWeakWord: 0.4,
@@ -33,6 +37,9 @@ export const PLANNER_CONFIG = {
     heavyDueLoad: 60,
     // Phase 4：句任务预算（与词汇共享同一份总预算）
     sentence: { shareOfRemaining: 0.3, minBlockMinutes: 3, maxTasks: 2 },
+    // 五模块最低覆盖：先保留可执行的最小时间，再让新词/到期词竞争剩余时间。
+    reserve: { vocabulary: 4, sentence: 3, reading: 6, input: 5, output: 4 },
+    reserveDropOrder: ['reading', 'input', 'output', 'sentence'] as const,
     retentionMinSamples: 3,
 } as const;
 export const TASK_LABELS: Record<string, string> = {
@@ -124,6 +131,7 @@ export interface PlannerInput {
     inputInput?: {
         sources: InputSource[];
         sessions: InputSession[];
+        transcripts?: import('./types.ts').Transcript[];
     } | null;
     /** Phase 9：今日表达任务（由 outputSelection 依据真实材料生成；null = 不安排） */
     outputTask?: OutputTaskSpec | null;
@@ -149,6 +157,7 @@ export interface BudgetBreakdown {
     weak: number;
     planned: number;
     unallocated: number;
+    reserved?: { vocabulary: number; sentence: number; reading: number; input: number; output: number; total: number };
     load: {
         dueTotal: number;
         duePlanned: number;
@@ -536,26 +545,57 @@ export function createDailyPlan(input: PlannerInput, reservedNew: ReadonlySet<st
         }
     }
     let remaining = Math.max(0, available - closingMinutes - recallMinutes - recoveryMinutes);
+    // —— 先保留可执行模块的最低覆盖，再让新词/到期/弱词竞争剩余时间 ——
+    const reserve = PLANNER_CONFIG.reserve;
+    const moduleReady = {
+        sentence: caps.sentence.available && !!(input.sentenceInput?.sentences.length || input.sentenceInput?.materialSentences?.length),
+        reading: caps.reading.available && !!input.readingInput?.passages?.length,
+        input: caps.input.available && !!input.inputInput?.sources?.some(s => s.url.startsWith('http')),
+        output: caps.output.available && !!input.outputTask,
+    };
+    type ReserveModule = keyof typeof moduleReady;
+    const moduleReserve: Record<ReserveModule, number> = { sentence: 0, reading: 0, input: 0, output: 0 };
+    for (const key of Object.keys(moduleReady) as ReserveModule[])
+        if (moduleReady[key])
+            moduleReserve[key] = reserve[key];
+    const reservedTotal = () => moduleReserve.sentence + moduleReserve.reading + moduleReserve.input + moduleReserve.output;
+    for (const key of PLANNER_CONFIG.reserveDropOrder) {
+        if (remaining >= reservedTotal() + reserve.vocabulary)
+            break;
+        if (!moduleReserve[key])
+            continue;
+        moduleReserve[key] = 0;
+        reasons.push(`constrained-drop-${key}`);
+    }
+    const vocabPool = Math.max(0, remaining - reservedTotal());
+    if (remaining > 0 && vocabPool < reserve.vocabulary)
+        reasons.push('constrained-vocabulary-low');
+    const dueNeed = Math.ceil(dueAll.length * PLANNER_CONFIG.minutesPerDueWord);
+    const goal = validNewWordGoal(input.newWordGoal) ? input.newWordGoal : null;
+    // 智能模式给新词留出最低空间；手动目标则先满足到期复习，避免“定了 40 个却把到期词挤掉”。
+    const dueReserve = goal === null
+        ? Math.min(dueNeed, Math.max(0, vocabPool - 1))
+        : Math.min(dueNeed, vocabPool);
     const recommendation = recommendedNewWordCount({
-        availableMinutes: remaining,
+        availableMinutes: Math.max(0, vocabPool - dueReserve),
         energyState: energy,
         d1Retention: retention.d1,
         d7Retention: retention.d7,
         weakLoad: weakAll.length,
         dueLoad: dueAll.length,
     });
-    const goal = validNewWordGoal(input.newWordGoal) ? input.newWordGoal : null;
     const requested = goal === null ? recommendation.recommended
         : Math.max(0, goal - new Set([...firstAttemptedOn(input.records, date), ...reservedNew]).size);
     if (goal === null) reasons.push(...recommendation.reasons);
-    const dueReserve = goal === null ? 0 : Math.min(remaining, Math.ceil(dueAll.length * PLANNER_CONFIG.minutesPerDueWord));
-    const newBudget = goal === null ? remaining * PLANNER_CONFIG.newWordShareCap : remaining - dueReserve;
+    const newBudget = goal === null
+        ? Math.min(Math.max(0, vocabPool - dueReserve), vocabPool * PLANNER_CONFIG.newWordShareCap)
+        : Math.max(0, vocabPool - dueReserve);
     const newCapByBudget = newBudget >= (goal === null ? 0 : 2) ? Math.floor(newBudget / PLANNER_CONFIG.minutesPerNewWord) : 0;
     let newCount = Math.min(requested, Math.max(0, newCapByBudget));
     if (goal !== null && newCount < requested) reasons.push('new-goal-budget');
     if (goal === null && newCount < 2) {
         newCount = 0;
-        if (remaining > 0)
+        if (vocabPool > 0)
             reasons.push('new-deferred-budget');
     }
     const queue = buildNewWordQueue(reservedNew.size ? input.words.filter(w => !reservedNew.has(w.id)) : input.words, { count: newCount, miniUnit: input.miniUnit ?? null, now });
@@ -566,11 +606,11 @@ export function createDailyPlan(input: PlannerInput, reservedNew: ReadonlySet<st
     if (newIds.length < newCount)
         reasons.push(`pool-limited-${newIds.length}/${newCount}`);
     let newMinutes = newIds.length ? Math.max(goal === null ? 0 : 2, Math.ceil(newIds.length * PLANNER_CONFIG.minutesPerNewWord)) : 0;
-    let dueBudget = Math.max(0, remaining - newMinutes);
+    let dueBudget = Math.max(0, vocabPool - newMinutes);
     let dueTarget = Math.min(dueAll.length, Math.floor(dueBudget / PLANNER_CONFIG.minutesPerDueWord));
     let dueMinutes = dueTarget ? Math.ceil(dueTarget * PLANNER_CONFIG.minutesPerDueWord) : 0;
-    if (newMinutes + dueMinutes > remaining) {
-        dueTarget = Math.max(0, Math.floor((remaining - newMinutes) / PLANNER_CONFIG.minutesPerDueWord));
+    if (newMinutes + dueMinutes > vocabPool) {
+        dueTarget = Math.max(0, Math.floor((vocabPool - newMinutes) / PLANNER_CONFIG.minutesPerDueWord));
         dueMinutes = dueTarget ? Math.ceil(dueTarget * PLANNER_CONFIG.minutesPerDueWord) : 0;
     }
     if (dueAll.length > dueTarget)
@@ -583,24 +623,41 @@ export function createDailyPlan(input: PlannerInput, reservedNew: ReadonlySet<st
             return pb - pa;
         return a < b ? -1 : 1;
     });
-    let weakBudget = Math.max(0, remaining - newMinutes - dueMinutes);
+    let weakBudget = Math.max(0, vocabPool - newMinutes - dueMinutes);
     let weakTarget = Math.min(weakIds.length, Math.floor(weakBudget / PLANNER_CONFIG.minutesPerWeakWord));
     let weakMinutes = weakTarget ? Math.ceil(weakTarget * PLANNER_CONFIG.minutesPerWeakWord) : 0;
-    while (weakTarget > 0 && newMinutes + dueMinutes + weakMinutes > remaining) {
+    while (weakTarget > 0 && newMinutes + dueMinutes + weakMinutes > vocabPool) {
         weakTarget--;
         weakMinutes = weakTarget ? Math.ceil(weakTarget * PLANNER_CONFIG.minutesPerWeakWord) : 0;
     }
     const dueWords = dueAll.slice().sort((a, b) => dueOrder(a, b, auth, now)).slice(0, dueTarget);
     const weakWords = weakIds.slice(0, weakTarget);
     const weakObjs = weakWords.map(id => input.words.find(w => w.id === id)).filter((w): w is Word => !!w);
+    // —— 模块预算：最低覆盖 + 剩余时间按权重扩展（都在总预算内）——
+    const vocabUsed = newMinutes + dueMinutes + weakMinutes;
+    const moduleExtra = Math.max(0, remaining - reservedTotal() - vocabUsed);
+    const moduleWeights: Record<ReserveModule, number> = { sentence: 0.25, reading: 0.35, input: 0.2, output: 0.2 };
+    const readyModules = (Object.keys(moduleReady) as ReserveModule[]).filter(k => moduleReady[k]);
+    const weightTotal = readyModules.reduce((n, k) => n + moduleWeights[k], 0) || 1;
+    const moduleBudget: Record<ReserveModule, number> = { sentence: 0, reading: 0, input: 0, output: 0 };
+    let distributed = 0;
+    for (const [i, key] of readyModules.entries()) {
+        const share = i === readyModules.length - 1
+            ? moduleExtra - distributed
+            : Math.floor(moduleExtra * moduleWeights[key] / weightTotal);
+        moduleBudget[key] = moduleReserve[key] + Math.max(0, share);
+        distributed += Math.max(0, share);
+    }
     // —— Phase 4：句任务（只在 sentence capability 真实可用且有真实句源时生成）——
-    const vocabPlanned = closingMinutes + recallMinutes + recoveryMinutes + newMinutes + dueMinutes;
-    const sentenceBudgetTotal = Math.max(0, remaining - (newMinutes + dueMinutes));
+    const sentenceBudgetTotal = moduleBudget.sentence;
+    const dayFocus = seedFocusWords({ now, words: input.words, records: input.records, miniUnit: input.miniUnit,
+        newIds, dueIds: dueWords.map(w => w.id), weakIds: weakWords });
+    const dayFocusWordIds = dayFocus.map(word => word.wordId);
+    const dayFocusWords = dayFocus.map(word => word.en);
     const sentenceDescriptors: SentenceTaskDescriptor[] = [];
-    if (caps.sentence.available && input.sentenceInput && sentenceBudgetTotal >= PLANNER_CONFIG.sentence.minBlockMinutes) {
-        const wanted = Math.min(sentenceBudgetTotal, Math.max(PLANNER_CONFIG.sentence.minBlockMinutes, Math.floor(remaining * PLANNER_CONFIG.sentence.shareOfRemaining)));
+    if (moduleReady.sentence && sentenceBudgetTotal >= PLANNER_CONFIG.sentence.minBlockMinutes) {
         try {
-            sentenceDescriptors.push(...planSentenceTasks({ ...input.sentenceInput, now, availableMinutes: wanted, energy, maxTasks: PLANNER_CONFIG.sentence.maxTasks }));
+            sentenceDescriptors.push(...planSentenceTasks({ ...input.sentenceInput!, now, availableMinutes: sentenceBudgetTotal, energy, maxTasks: PLANNER_CONFIG.sentence.maxTasks, preferWordIds: dayFocusWordIds }));
         }
         catch (e) {
             reasons.push(`sentence-selection-error:${(e as Error).message}`);
@@ -608,39 +665,53 @@ export function createDailyPlan(input: PlannerInput, reservedNew: ReadonlySet<st
         if (!sentenceDescriptors.length)
             reasons.push('sentence-no-eligible-source');
     }
-    const sentenceCapByBudget = Math.max(0, remaining - (newMinutes + dueMinutes));
+    else if (moduleReady.sentence && !sentenceBudgetTotal)
+        reasons.push('sentence-deferred-budget');
     let sentenceMinutesUsed = 0;
     const sentenceTasks: PlanItem[] = [];
     for (const d of sentenceDescriptors) {
-        if (sentenceMinutesUsed + d.minutes > sentenceCapByBudget)
+        if (sentenceMinutesUsed + d.minutes > sentenceBudgetTotal)
             break;
         sentenceMinutesUsed += d.minutes;
-        sentenceTasks.push(makeTask(date, d.kind, d.minutes, d.sentenceIds, {
-            priority: d.priority, critical: d.critical, flexible: d.flexible, source: d.source,
-            reason: d.reasons, module: 'sentence', capabilityRequired: 'sentence',
-            targetGrammar: d.targetGrammar,
-        }));
+        sentenceTasks.push({
+            ...makeTask(date, d.kind, d.minutes, d.sentenceIds, {
+                priority: d.priority, critical: d.critical, flexible: d.flexible, source: d.source,
+                reason: d.reasons, module: 'sentence', capabilityRequired: 'sentence',
+                targetGrammar: d.targetGrammar,
+            }),
+            minMinutes: Math.min(moduleReserve.sentence || d.minutes, d.minutes),
+        });
     }
     if (sentenceDescriptors.length && !sentenceTasks.length)
         reasons.push('sentence-deferred-budget');
     reasons.push(`sentence-block-${sentenceMinutesUsed}min/${sentenceBudgetTotal}min`);
     // —— Phase 5：阅读任务（只有存在真实文章时才生成；绝不造假文章）——
-    const readingCapByBudget = Math.max(0, remaining - (newMinutes + dueMinutes + sentenceMinutesUsed));
+    const readingCapByBudget = moduleBudget.reading;
     let readingMinutesUsed = 0;
     const readingTasks: PlanItem[] = [];
-    if (caps.reading.available && input.readingInput) {
+    if (moduleReady.reading && input.readingInput) {
         let descriptors: ReadingTaskDescriptor[] = [];
         try {
+            const { passages, sessions } = input.readingInput;
+            const unit = input.miniUnit;
+            const transfer = unit && nextDay(unit) === 3 ? transferCandidates(passages, unit) : [];
+            const linked = transfer.length ? transfer : passages.filter(p => p.id === unit?.anchorMaterialId);
+            const focusedPassages = hasShortEnoughPassage(linked, readingCapByBudget) ? linked : passages;
+            const allowed = new Set(focusedPassages.map(p => p.id));
             descriptors = planReadingTasks({
-                passages: input.readingInput.passages, sessions: input.readingInput.sessions,
-                now, availableMinutes: readingCapByBudget, energy,
+                passages: focusedPassages, sessions: sessions.filter(s => allowed.has(s.passageId)),
+                now, availableMinutes: readingCapByBudget, energy, targetWords: dayFocusWords,
+                miniUnitTheme: unit?.topic || unit?.theme,
             });
         }
         catch (e) {
             reasons.push(`reading-selection-error:${(e as Error).message}`);
         }
-        if (!descriptors.length)
+        if (!descriptors.length) {
             reasons.push(readingUnavailableReason(input.readingInput.passages) ? 'reading-no-material' : 'reading-nothing-scheduled');
+            if (!hasShortEnoughPassage(input.readingInput.passages, readingCapByBudget))
+                reasons.push('reading-material-too-long-for-budget');
+        }
         for (const d of descriptors) {
             if (readingMinutesUsed + d.minutes > readingCapByBudget)
                 break;
@@ -648,19 +719,25 @@ export function createDailyPlan(input: PlannerInput, reservedNew: ReadonlySet<st
             const t = makeTask(date, d.kind, d.minutes, d.passageIds, {
                 priority: d.priority, critical: d.critical, flexible: d.flexible, source: 'reading',
                 reason: d.reasons, module: 'reading', capabilityRequired: 'reading', label: d.label,
+                targetGrammar: d.targetGrammar,
             });
-            readingTasks.push(d.sessionId ? { ...t, targetSessionId: d.sessionId } : t);
+            readingTasks.push(d.sessionId ? { ...t, targetSessionId: d.sessionId, minMinutes: Math.min(moduleReserve.reading, d.minutes) } : { ...t, minMinutes: Math.min(moduleReserve.reading, d.minutes) });
         }
         if (descriptors.length && !readingTasks.length)
             reasons.push('reading-deferred-budget');
     }
+    else if (moduleReady.reading && !readingCapByBudget)
+        reasons.push('reading-deferred-budget');
     reasons.push(`reading-block-${readingMinutesUsed}min/${readingCapByBudget}min`);
     // —— Phase 8：真实输入任务（只在有真实材料/未完成会话时生成）——
-    const inputCapByBudget = Math.max(0, remaining - (newMinutes + dueMinutes + sentenceMinutesUsed + readingMinutesUsed));
+    const inputCapByBudget = moduleBudget.input;
     let inputMinutesUsed = 0;
     const inputTasks: PlanItem[] = [];
-    if (caps.input.available && input.inputInput) {
-        const descriptor = planInputTask({ sources: input.inputInput.sources, sessions: input.inputInput.sessions, now, availableMinutes: inputCapByBudget, energy });
+    if (moduleReady.input && input.inputInput) {
+        const selectedReading = input.readingInput?.passages.find(p => p.id === readingTasks[0]?.refs?.[0]);
+        const descriptor = planInputTask({ sources: input.inputInput.sources, sessions: input.inputInput.sessions, now, availableMinutes: inputCapByBudget, energy, targetWords: dayFocusWords, transcripts: input.inputInput.transcripts,
+            miniUnitTheme: input.miniUnit?.topic || input.miniUnit?.theme, readingTopic: selectedReading?.topic,
+        });
         if (descriptor) {
             inputMinutesUsed = descriptor.minutes;
             const inputTask = makeTask(date, descriptor.kind, descriptor.minutes, [descriptor.sourceId], {
@@ -669,6 +746,7 @@ export function createDailyPlan(input: PlannerInput, reservedNew: ReadonlySet<st
             });
             if (descriptor.sessionId)
                 inputTask.targetSessionId = descriptor.sessionId;
+            inputTask.minMinutes = Math.min(moduleReserve.input, descriptor.minutes);
             inputTasks.push(inputTask);
         }
         else {
@@ -676,23 +754,38 @@ export function createDailyPlan(input: PlannerInput, reservedNew: ReadonlySet<st
             reasons.push(why ? 'input-no-material' : 'input-nothing-scheduled');
         }
     }
+    else if (moduleReady.input && !inputCapByBudget)
+        reasons.push('input-deferred-budget');
     // —— Phase 9：真实表达任务（有任务且装得下才排；没有就不排，不造假）——
-    const outputCapByBudget = Math.max(0, remaining - (newMinutes + dueMinutes + sentenceMinutesUsed + readingMinutesUsed + inputMinutesUsed));
+    const outputCapByBudget = moduleBudget.output;
     let outputMinutesUsed = 0;
     const outputTasks: PlanItem[] = [];
-    if (caps.output.available && input.outputTask) {
-        const descriptor = planOutputTask(input.outputTask, { now, availableMinutes: outputCapByBudget, energy });
+    if (moduleReady.output && input.outputTask) {
+        // 短计划不把“3–5 句总结”原样塞进 4 分钟：真正缩成 1–2 句的独立表达任务。
+        const bounded = outputCapByBudget <= 6 && input.outputTask.taskType !== 'one_sentence'
+            ? { ...input.outputTask, taskType: 'one_sentence' as const, communicationGoal: '用 1–2 句英语说出今天材料最重要的意思', expectedMinutes: outputCapByBudget, minWords: Math.min(input.outputTask.minWords, 8), maxWords: Math.min(input.outputTask.maxWords, 40) }
+            : input.outputTask;
+        const descriptor = planOutputTask(bounded, { now, availableMinutes: outputCapByBudget, energy });
         if (descriptor) {
             outputMinutesUsed = descriptor.minutes;
-            outputTasks.push(makeTask(date, descriptor.kind, descriptor.minutes, [descriptor.sourceId], {
+            const outputTask = makeTask(date, descriptor.kind, descriptor.minutes, [descriptor.sourceId], {
                 priority: 35, critical: false, flexible: true, source: 'output', module: 'output',
-                capabilityRequired: 'output', label: descriptor.label, reason: descriptor.reasons,
-            }));
+                capabilityRequired: 'output', label: descriptor.label,
+                reason: [...descriptor.reasons, ...(bounded !== input.outputTask ? ['bounded-output-1-2-sentences'] : [])],
+            });
+            outputTask.minMinutes = Math.min(moduleReserve.output, descriptor.minutes);
+            outputTask.outputSpec = structuredClone(bounded);
+            outputTask.outputSpecVersion = 1;
+            if (bounded.sourceType === 'input' || bounded.sourceType === 'reading')
+                outputTask.targetSessionId = bounded.sourceId;
+            outputTasks.push(outputTask);
         }
         else {
             reasons.push('output-deferred-budget');
         }
     }
+    else if (moduleReady.output && !outputCapByBudget)
+        reasons.push('output-deferred-budget');
     // 动态顺序：状态差 / 到期负载重 → 记忆优先；否则先建新编码。
     const memoryFirst = energy === 'low' || dueAll.length >= PLANNER_CONFIG.heavyDueLoad;
     reasons.push(memoryFirst ? 'order-memory-first' : 'order-new-first');
@@ -731,7 +824,7 @@ export function createDailyPlan(input: PlannerInput, reservedNew: ReadonlySet<st
     // —— Phase 11：考试迁移（可选、短时、低优先级；不挤占关键记忆任务）——
     const examTasks: PlanItem[] = [];
     if (caps.exam?.available && input.examTask) {
-        const cap = Math.max(0, remaining - (newMinutes + dueMinutes + sentenceMinutesUsed + readingMinutesUsed + inputMinutesUsed + outputMinutesUsed));
+        const cap = Math.max(0, remaining - (newMinutes + dueMinutes + weakMinutes + sentenceMinutesUsed + readingMinutesUsed + inputMinutesUsed + outputMinutesUsed));
         if (input.examTask.minutes <= cap) {
             examTasks.push(makeTask(date, 'exam-practice', input.examTask.minutes, [input.examTask.itemId], {
                 priority: 32, critical: false, flexible: true, source: 'exam', module: 'exam', capabilityRequired: 'exam',
@@ -756,11 +849,28 @@ export function createDailyPlan(input: PlannerInput, reservedNew: ReadonlySet<st
     }
     // 数值安全：任何取整误差都不得突破总预算；优先收缩柔性任务。
     trimToBudget(tasks, available, reasons);
+    // —— Daily focus：只从真实任务 refs、真实记录、当前 Mini Unit 与材料生成 ——
+    const focusResult = buildPlanFocus({
+        now, tasks, words: input.words, records: input.records, miniUnit: input.miniUnit ?? null,
+        grammarAttempts: input.sentenceInput?.grammarAttempts ?? [], sentences: input.sentenceInput?.sentences ?? [],
+        materialSentences: input.sentenceInput?.materialSentences,
+        passages: input.readingInput?.passages ?? [], inputSources: input.inputInput?.sources ?? [],
+        inputSessions: input.inputInput?.sessions ?? [], transcripts: input.inputInput?.transcripts ?? [],
+        outputTaskId: input.outputTask?.id ?? null,
+    });
+    for (const task of tasks) {
+        const target = focusResult.taskTargets[task.id];
+        if (target) {
+            task.targetWordIds = target.wordIds;
+            task.targetGrammarIds = target.grammarIds;
+        }
+    }
     const planned = round1(tasks.reduce((n, t) => n + t.minutes, 0));
     const budget: BudgetBreakdown = {
         availableMinutes: available, closing: closingMinutes, yesterdayRecall: recallMinutes, recovery: recoveryMinutes,
         newPreview: previewTask?.minutes ?? 0, newRecall: recallTask?.minutes ?? 0, due: dueMinutes, weak: weakMinutes, sentence: round1(sentenceMinutesUsed), reading: round1(readingMinutesUsed), input: round1(inputMinutesUsed), output: round1(outputMinutesUsed), exam: round1(examTasks.reduce((n, t) => n + t.minutes, 0)),
         planned, unallocated: round1(Math.max(0, available - planned)),
+        reserved: { vocabulary: reserve.vocabulary, sentence: moduleReserve.sentence, reading: moduleReserve.reading, input: moduleReserve.input, output: moduleReserve.output, total: reservedTotal() + reserve.vocabulary },
         load: { dueTotal: dueAll.length, duePlanned: dueWords.length, weakTotal: weakAll.length, weakPlanned: weakWords.length, newRequested: goal ?? recommendation.recommended, newPlanned: newIds.length, forgottenPlanned: forgottenIds.length, memoryDebt: Math.max(0, dueAll.length - dueWords.length), sentenceTasks: sentenceTasks.length, sentenceSentences: sentenceTasks.reduce((n, t) => n + (t.refs ?? []).length, 0), readingTasks: readingTasks.length, readingMinutes: round1(readingMinutesUsed), inputTasks: inputTasks.length, inputMinutes: round1(inputMinutesUsed), outputTasks: outputTasks.length, outputMinutes: round1(outputMinutesUsed), examTasks: examTasks.length, examMinutes: round1(examTasks.reduce((n, t) => n + t.minutes, 0)) },
         reasons,
     };
@@ -777,7 +887,7 @@ export function createDailyPlan(input: PlannerInput, reservedNew: ReadonlySet<st
         capabilities: caps,
         planRequest: { availableMinutes: available, energyState: energy, lastActivityAt, recovery, retention, sampleSize: sample.length },
         ...(input.newWordGoal !== undefined ? { newWordGoal: goal } : {}),
-        budget, recovery, calibration: null, taskActions: [],
+        budget, recovery, calibration: null, taskActions: [], focus: focusResult.focus,
     };
     return { plan, budget, reasons };
 }
@@ -824,13 +934,14 @@ function trimToBudget(tasks: PlanItem[], available: number, reasons: string[]): 
     for (let i = tasks.length - 1; i >= 0 && total() > available; i--) {
         const t = tasks[i];
         // 已完成/已开始的真实会话不能被预算裁剪改写；Only 未开始部分可缩。
-        if (t.status === 'done' || t.status === 'started')
+        if (t.status === 'done' || t.status === 'started' || t.startedAt != null)
             continue;
         if (!t.flexible || t.minutes <= 1)
             continue;
         const original = t.minutes;
-        while (t.minutes > 1 && total() > available) {
-            t.minutes = round1(t.minutes - 0.5);
+        const floor = Math.max(1, t.minMinutes ?? 1);
+        while (t.minutes > floor && total() > available) {
+            t.minutes = round1(Math.max(floor, t.minutes - 0.5));
             const refs = t.refs ?? [];
             if (refs.length > 1) {
                 const keep = Math.max(1, Math.ceil(refs.length * (t.minutes / original)));
@@ -893,7 +1004,9 @@ export function applyPlanAction(plan: DailyPlan, taskId: string, action: PlanAct
         if (task.status !== 'pending' && task.status !== 'delayed')
             return { ok: false, plan, event: event(plan, taskId, 'start', 0, `invalid-from-${before}`, opts.now), reasons: [`invalid-from-${before}`] };
         task.status = 'started';
-        task.startedAt = opts.now;
+        task.startedAt ??= opts.now;
+        // 开始即冻结目标/材料/session：之后的 refresh 或 regenerate 不得改写。
+        lockTaskTargets(task, opts.now);
         reasons.push('task-started');
     }
     else if (action === 'complete') {
@@ -903,6 +1016,7 @@ export function applyPlanAction(plan: DailyPlan, taskId: string, action: PlanAct
         task.status = 'done';
         task.completedAt = opts.now;
         task.actualMinutes = round1(Math.max(0, actual));
+        lockTaskTargets(task, opts.now);
         delta = round1(task.actualMinutes - task.minutes);
         reasons.push(delta > 0 ? 'task-overrun' : delta < 0 ? 'task-early' : 'task-on-time');
         next.adjustments = [...next.adjustments, { at: opts.now, module: task.module, deltaMinutes: delta, reason: opts.reason ?? reasons[0] }];
@@ -913,6 +1027,7 @@ export function applyPlanAction(plan: DailyPlan, taskId: string, action: PlanAct
             return { ok: false, plan, event: event(plan, taskId, 'skip', 0, 'invalid-from-done', opts.now), reasons: ['invalid-from-done'] };
         task.status = 'skipped';
         task.completedAt = opts.now;
+        lockTaskTargets(task, opts.now);
         delta = round1(-task.minutes);
         if (task.critical) {
             reasons.push('critical-task-skipped-by-user');
@@ -983,7 +1098,7 @@ export function rebalance(plan: DailyPlan, now: number, reasons: string[]): void
             reasons.push('budget-tolerance-used');
         return;
     }
-    const flexible = open.filter(t => t.flexible);
+    const flexible = open.filter(t => t.flexible && isTaskUpdateable(t));
     const flexTotal = round1(flexible.reduce((n, t) => n + t.minutes, 0));
     const cap = round1(flexTotal * PLANNER_CONFIG.adjustment.maxRatio);
     const reduce = Math.min(over, cap);
@@ -994,10 +1109,11 @@ export function rebalance(plan: DailyPlan, now: number, reasons: string[]): void
     reasons.push(`overrun-bounded-${reduce}min`, over > cap ? 'overrun-exceeds-adjustment-cap' : 'overrun-within-cap');
     let left = reduce;
     for (const t of flexible) {
-        if (left <= 0 || t.minutes <= 1)
+        const floor = Math.max(1, t.minMinutes ?? 1);
+        if (left <= 0 || t.minutes <= floor)
             continue;
         const take = Math.min(left, round1(t.minutes * 0.5));
-        t.minutes = round1(Math.max(1, t.minutes - take));
+        t.minutes = round1(Math.max(floor, t.minutes - take));
         left = round1(left - take);
         t.reason = [...(t.reason ?? []), 'adjusted-after-overrun'];
     }
@@ -1024,14 +1140,15 @@ export function calibrateAfterRecall(plan: DailyPlan, evaluation: RecallEvaluati
     const recall = next.initialPlan.find(t => t.kind === 'new-recall');
     const previewRefs = preview?.refs ?? [];
     const before = previewRefs.length;
-    if (preview && preview.status === 'pending' && factor !== 1) {
+    const editable = (t: PlanItem | undefined): t is PlanItem => !!t && t.startedAt == null && (t.status === 'pending' || t.status === 'delayed');
+    if (editable(preview) && factor !== 1) {
         const per = PLANNER_CONFIG.minutesPerNewWord;
         const wanted = Math.max(0, Math.round(before * factor));
         if (wanted < before) {
             const keep = previewRefs.slice(0, wanted);
             preview.refs = keep;
             preview.minutes = round1(Math.max(1, Math.ceil(keep.length * per * PLANNER_CONFIG.previewShare)));
-            if (recall)
+            if (editable(recall))
                 recall.refs = keep;
             reasons.push(`retention-${retention}-reduce-new`);
         }
@@ -1041,13 +1158,31 @@ export function calibrateAfterRecall(plan: DailyPlan, evaluation: RecallEvaluati
             if (extra.length) {
                 preview.refs = [...(preview.refs ?? []), ...extra.map(w => w.id)];
                 preview.minutes = round1(Math.max(1, Math.ceil((preview.refs?.length ?? 0) * per * PLANNER_CONFIG.previewShare)));
-                if (recall)
+                if (editable(recall))
                     recall.refs = preview.refs;
                 reasons.push(`retention-${retention}-increase-new`);
             }
         }
-        if (recall)
+        if (editable(recall))
             recall.minutes = round1(Math.max(1, Math.ceil((recall.refs?.length ?? 0) * per * (1 - PLANNER_CONFIG.previewShare))));
+    }
+    else if (preview && !editable(preview) && factor !== 1)
+        reasons.push('retention-kept-started-tasks');
+    // 真实隔夜错误 → 只提升尚未开始的到期/弱词任务优先级；已完成/进行中/跳过保持原样。
+    const missed = new Set((evaluation.samples ?? []).filter(s => s.valid && !s.correct).map(s => s.wordId));
+    if (missed.size) {
+        for (const t of next.initialPlan) {
+            if (!editable(t))
+                continue;
+            if (t.kind !== 'due-review' && t.kind !== 'weak-review')
+                continue;
+            const hits = (t.refs ?? []).filter(id => missed.has(id)).length;
+            if (!hits)
+                continue;
+            t.priority = (t.priority ?? 50) + Math.min(15, hits * 5);
+            t.reason = [...new Set([...(t.reason ?? []), 'recall-miss-reprioritized'])];
+        }
+        reasons.push(`recall-missed-${missed.size}`);
     }
     if (retention < 0.6) {
         const weak = next.initialPlan.find(t => t.kind === 'weak-review');
@@ -1063,7 +1198,7 @@ export function calibrateAfterRecall(plan: DailyPlan, evaluation: RecallEvaluati
     }
     // 校准绝不能突破预算：超出时回退训练量
     if (planMinutes(next) > next.availableMinutes) {
-        const flexible = openTasks(next).filter(t => t.flexible);
+        const flexible = openTasks(next).filter(t => t.flexible && isTaskUpdateable(t));
         for (let i = flexible.length - 1; i >= 0 && planMinutes(next) > next.availableMinutes; i--) {
             const t = flexible[i];
             const refs = t.refs ?? [];
@@ -1077,6 +1212,7 @@ export function calibrateAfterRecall(plan: DailyPlan, evaluation: RecallEvaluati
         reasons.push('calibration-capped-by-budget');
     }
     next.calibration = { retention, factor, before, after: preview?.refs?.length ?? 0, reasons };
+    next.focus = syncFocusWords(next.focus, opts.words, next.initialPlan);
     const ev = event(next, '', 'calibrate', 0, reasons.join(',') || 'calibration-no-change', opts.now);
     next.taskActions = [...(next.taskActions ?? []), ev];
     touch(next);
@@ -1088,8 +1224,8 @@ export function regenerateRemaining(plan: DailyPlan, input: PlannerInput): PlanA
     const now = input.now;
     // 已完成 + 已开始的任务都保留：开始过的领域会话不能被“重新生成”抹掉。
     const done = plan.initialPlan.filter(t => t.status === 'done');
-    const started = plan.initialPlan.filter(t => t.status === 'started');
-    const preserved = [...done, ...started];
+    const started = plan.initialPlan.filter(t => t.status === 'started' || (t.status === 'delayed' && t.startedAt != null));
+    const preserved = structuredClone([...done, ...started]);
     const spent = round1(preserved.reduce((n, t) => n + (t.actualMinutes ?? t.minutes), 0));
     const totalBudget = Math.max(input.availableMinutes, spent + PLANNER_CONFIG.budget.min);
     const remainingBudget = Math.max(PLANNER_CONFIG.budget.min, round1(totalBudget - spent));
@@ -1098,10 +1234,11 @@ export function regenerateRemaining(plan: DailyPlan, input: PlannerInput): PlanA
     const isNew = (t: PlanItem) => t.kind === 'new-preview' || t.kind === 'new-recall';
     const previewed = new Set(input.words.filter(w => recallEligible(w) && w.previewResult !== 'skip').map(w => w.id));
     const reserved = new Set(trackGoal ? preserved.filter(isNew).flatMap(t => (t.refs ?? [])
-        .filter(id => t.kind !== 'new-preview' || t.status === 'started' || previewed.has(id))) : []);
+        .filter(id => t.kind !== 'new-preview' || started.some(active => active.id === t.id) || previewed.has(id))) : []);
     const reservedDue = new Set(trackGoal ? preserved.filter(t => t.kind === 'due-review').flatMap(t => t.refs ?? []) : []);
     const preservedIds = new Set(preserved.map(t => t.id));
     const carry = trackGoal ? plan.initialPlan.filter(t => t.kind === 'new-recall'
+        && !preservedIds.has(t.id)
         && (t.status === 'pending' || t.status === 'delayed' || (t.status === 'replaced' && t.note?.includes('回归模式暂缓')))
         && t.dependencies?.some(id => preservedIds.has(id))).map(t => {
         const dependencyStarted = started.some(p => t.dependencies?.includes(p.id));
@@ -1126,6 +1263,8 @@ export function regenerateRemaining(plan: DailyPlan, input: PlannerInput): PlanA
         if (trackGoal && (isNew(t) || t.kind === 'due-review')) return true;
         if (preservedKinds.has(t.kind))
             return false;
+        if (started.some(active => active.module === t.module && active.refs?.some(ref => t.refs?.includes(ref))))
+            return false;
         if (t.kind === 'yesterday-recall' && recallDone)
             return false;
         if (t.kind === 'closing-recall' && closingDone)
@@ -1140,6 +1279,11 @@ export function regenerateRemaining(plan: DailyPlan, input: PlannerInput): PlanA
         t.dependencies = t.dependencies?.map(id => remap.get(id) ?? id);
     }
     const tasks = [...kept, ...fresh];
+    // 重新生成只影响未开始的任务；已锁定任务恢复原 refs/目标/session/spec。
+    for (const t of tasks) {
+        if (!isTaskUpdateable(t))
+            restoreTaskLock(t);
+    }
     if (!trackGoal) trimToBudget(tasks, totalBudget, []);
     const next: DailyPlan = {
         ...plan,
@@ -1154,6 +1298,7 @@ export function regenerateRemaining(plan: DailyPlan, input: PlannerInput): PlanA
         newWordGoal: goal,
         recovery: rebuilt.plan.recovery,
         capabilities: rebuilt.plan.capabilities,
+        focus: syncFocusWords(rebuilt.plan.focus, input.words, tasks),
     };
     const ev = event(next, '', 'regenerate', 0, 'regenerate-remaining-only', now);
     next.taskActions = [...(next.taskActions ?? []), ev];
@@ -1187,6 +1332,135 @@ export function buildReplacement(plan: DailyPlan, task: PlanItem, words: Word[],
         return null;
     const picked = candidates.sort((a, b) => priority(b, now) - priority(a, now)).slice(0, Math.max(1, (task.refs ?? []).length));
     return makeTask(plan.id, task.kind ?? 'micro-task', task.minutes, picked.map(w => w.id), { priority: task.priority ?? 50, critical: false, flexible: true, source: task.source ?? 'replace', reason: ['replacement-same-goal'] });
+}
+/**
+ * 可更新判定：只有「未真正开始」的柔性任务才允许被刷新/重排改目标。
+ * delayed 是状态而非"没开始"——startedAt 会跨 delay 保留，因此还要检查 startedAt。
+ * 已开始/完成/跳过/替换，或 critical 任务，一律不可更新。
+ */
+export function isTaskUpdateable(task: PlanItem): boolean {
+    return (task.status === 'pending' || task.status === 'delayed')
+        && task.startedAt == null
+        && task.flexible !== false
+        && task.critical !== true;
+}
+/** 为非可更新任务写入目标快照；已有快照不覆盖（快照只写一次）。 */
+export function lockTaskTargets(task: PlanItem, at: number): void {
+    if (task.targetLock)
+        return;
+    task.targetLock = {
+        version: 1, at, status: task.status,
+        refs: [...(task.refs ?? [])],
+        targetWordIds: [...(task.targetWordIds ?? [])],
+        targetGrammarIds: [...(task.targetGrammarIds ?? [])],
+        ...(task.targetSessionId ? { targetSessionId: task.targetSessionId } : {}),
+        ...(task.outputSpec ? { outputTaskId: task.outputSpec.id, outputSpec: structuredClone(task.outputSpec) } : {}),
+    };
+}
+/** 刷新/重排后恢复已锁定任务的绑定，保证 started/done/skipped 不被改写。 */
+export function restoreTaskLock(task: PlanItem): void {
+    const lock = task.targetLock;
+    if (!lock || lock.version !== 1)
+        return;
+    task.refs = [...lock.refs];
+    task.targetWordIds = [...lock.targetWordIds];
+    task.targetGrammarIds = [...lock.targetGrammarIds];
+    if (lock.targetSessionId)
+        task.targetSessionId = lock.targetSessionId;
+    else
+        delete task.targetSessionId;
+    if (lock.outputSpec) {
+        task.outputSpec = structuredClone(lock.outputSpec);
+        task.outputSpecVersion = 1;
+    }
+}
+/**
+ * 阅读/输入刚完成时，把真实来源与 session ID 交给尚未开始的表达任务。
+ * 只改 pending/delayed、未开始且柔性的 output 任务；已开始/已完成/已跳过/已替换一律不动。
+ */
+export function handoffCompletedToOutput(plan: DailyPlan, module: 'reading' | 'input', sessionId: string, outputTask: OutputTaskSpec | null, now: number): { plan: DailyPlan; ok: boolean; reason: string } {
+    const task = plan.initialPlan.find(t => t.module === 'output' && isTaskUpdateable(t));
+    if (!task)
+        return { plan, ok: false, reason: 'no-unstarted-output-task' };
+    if (!outputTask)
+        return { plan, ok: false, reason: `no-output-source-after-${module}` };
+    // 交接必须精确指向刚完成的那个真实会话；同模块的其他会话不算。
+    if (outputTask.sourceType !== module || !outputTask.sourceId || outputTask.sourceId !== sessionId)
+        return { plan, ok: false, reason: 'output-source-session-mismatch' };
+    const descriptor = planOutputTask(outputTask, { now, availableMinutes: task.minutes, energy: plan.energyState });
+    if (!descriptor)
+        return { plan, ok: false, reason: 'output-source-does-not-fit' };
+    const next: DailyPlan = structuredClone(plan);
+    const target = next.initialPlan.find(t => t.id === task.id)!;
+    target.refs = [outputTask.id];
+    target.label = descriptor.label;
+    target.reason = [...new Set([...(target.reason ?? []).filter(r => !r.startsWith('handoff-')), `handoff-${module}-${sessionId}`, ...descriptor.reasons])];
+    target.targetSessionId = sessionId;
+    // 精确任务契约快照：恢复/重进时直接用，不再从今天已变化的候选重建。
+    target.outputSpec = structuredClone(outputTask);
+    target.outputSpecVersion = 1;
+    const focusWords = new Map((next.focus?.words ?? []).map(w => [w.en.toLowerCase(), w.wordId]));
+    target.targetWordIds = outputTask.targetWords.map(en => focusWords.get(en.toLowerCase())).filter((x): x is string => !!x);
+    target.targetGrammarIds = outputTask.targetGrammar;
+    if (next.focus) {
+        next.focus.evidence.outputTaskId = outputTask.id;
+        next.focus.notes = [...new Set([...next.focus.notes, `output-handoff-${module}-${sessionId}`])];
+    }
+    touch(next);
+    return { plan: next, ok: true, reason: `handoff-${module}` };
+}
+/**
+ * 真实任务完成后重建教学重点：目标词/记录 ID 用最新 data.records；
+ * 只调整 pending 任务的目标与优先级/排序线索，不改 started/done/skipped/replaced 的内容或 id。
+ */
+export function refreshPlanFocus(plan: DailyPlan, input: Omit<import('./planFocus.ts').FocusBuildInput, 'tasks'>): DailyPlan {
+    const next: DailyPlan = structuredClone(plan);
+    const records = [...input.records].sort((a, b) => a.at - b.at);
+    const focusInput = { ...input, records, tasks: next.initialPlan };
+    const currentFocus = buildPlanFocus(focusInput);
+    const sentencePool = [...(input.sentences ?? []), ...(input.materialSentences ?? [])];
+    const preferred = currentFocus.focus.words.map(w => ({ id: w.wordId, en: w.en }));
+    const recentMistakes = new Set(records.slice(-40).filter(r => !r.correct).map(r => r.wordId));
+    const targetWeight = (text: string) => observedWordForms(text, preferred).reduce((total, word) => total + (recentMistakes.has(word.id) ? 2 : 1), 0);
+    let changed = false;
+    for (const task of next.initialPlan) {
+        if (task.module !== 'sentence' || !isTaskUpdateable(task) || !input.concepts || !task.refs?.length)
+            continue;
+        const selected = selectSentenceBatch({ now: input.now, sentences: sentencePool,
+            words: input.words, concepts: input.concepts, grammarAttempts: input.grammarAttempts ?? [], sentenceAttempts: input.sentenceAttempts,
+            miniUnit: input.miniUnit, availableMinutes: task.minutes, energy: next.energyState,
+            preferWordIds: preferred.map(w => w.id), preferConceptIds: task.targetGrammar,
+        }, task.refs.length);
+        const chosen = selected.filter(s => !next.initialPlan.some(other => other !== task && other.module === 'sentence' && other.refs?.includes(s.record.id)));
+        const previousMatch = task.refs.reduce((count, id) => count + targetWeight(sentencePool.find(s => s.id === id)?.text ?? ''), 0);
+        if (chosen.length !== task.refs.length || chosen.reduce((count, s) => count + targetWeight(s.record.text), 0) <= previousMatch)
+            continue;
+        task.refs = chosen.map(s => s.record.id);
+        task.targetGrammar = [...new Set(chosen.flatMap(s => s.targetGrammar))];
+        task.reason = [...new Set([...(task.reason ?? []).filter(r => !r.startsWith('text-focus-words-')), 'reselected-from-current-focus'])];
+        changed = true;
+    }
+    const result = changed ? buildPlanFocus(focusInput) : currentFocus;
+    for (const task of next.initialPlan) {
+        // 已开始/完成/跳过/替换的任务：目标、材料与 session 全部冻结，不参与刷新。
+        if (!isTaskUpdateable(task)) {
+            lockTaskTargets(task, input.now);
+            continue;
+        }
+        const target = result.taskTargets[task.id];
+        if (!target)
+            continue;
+        task.targetWordIds = target.wordIds;
+        task.targetGrammarIds = target.grammarIds;
+        const hits = target.wordIds.filter(id => recentMistakes.has(id)).length;
+        if (hits && (task.module === 'sentence' || task.module === 'reading' || task.module === 'input' || task.module === 'output')) {
+            task.priority = (task.priority ?? 50) + Math.min(12, hits * 4);
+            task.reason = [...new Set([...(task.reason ?? []), 'focus-recent-mistake-match'])];
+        }
+    }
+    next.focus = result.focus;
+    touch(next);
+    return next;
 }
 // 不变量：用于测试与持久化前的断言
 export function assertPlanInvariants(plan: DailyPlan): void {

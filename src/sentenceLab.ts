@@ -277,6 +277,20 @@ export function buildLabPlan(record: SentenceRecord, structure: SentenceStructur
             conceptIds: ['structure.core'], clauseIds: [main.id],
         });
     }
+    // 没有可靠句法树时，仍可练习正文中直接可见的「情态动词 + 动词」；不推断整句主干。
+    if (!steps.length && uncertain && main) {
+        const modal = structure.tokens.findIndex((token, i) => i > main.start && i < main.end
+            && /^(can|could|may|might|must|should|will|would|shall)$/i.test(token.text)
+            && /^[a-z]+[.!?]?$/i.test(structure.tokens[i + 1]?.text ?? '')
+            && !/^(the|a|an|of|to|i|you|he|she|it|we|they)$/i.test(structure.tokens[i + 1].text.replace(/[.!?]$/, '')));
+        if (modal >= 0) {
+            const span: [number, number] = [modal, modal + 1];
+            const choice = spanOptionSet(structure, record, 'predicate', span, main, '情态动词及其所带的动词');
+            steps.push({ id: 'modal-pair', kind: 'predicate', question: '哪一组词由情态动词和其后的动词组成？',
+                options: choice.options, correctId: choice.correctId, explain: `原句用「${spanText(structure, span)}」表达动作和语气。`,
+                hints: ['先找 can、will 或 might 这样的词。', '再看它后面的动词。'], conceptIds: ['verb.modal'], clauseIds: [main.id] });
+        }
+    }
     return { sentenceId: record.id, steps, simplified: simple && steps.length <= 3, uncertain, notes };
 }
 // —— 分层辅助（Scaffolding）——

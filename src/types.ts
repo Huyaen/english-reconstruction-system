@@ -548,6 +548,7 @@ export interface OutputFeedback {
     corrections: OutputErrorSpan[];
     grammarConceptIds: string[];
     targetWordIds: string[];
+    confirmedTargetWords?: string[];
     upgrade: OutputUpgrade | null;
     nextPractice: string;
     feedbackScope: OutputFeedbackScope;
@@ -629,6 +630,7 @@ export interface OutputAttempt {
     promptVersion?: string;
     aiGenerationId?: string | null;
     feedback?: OutputFeedback | null;
+    feedbackFailure?: OutputFeedbackFailure | null;
     revisions?: OutputRevisionRecord[];
     status?: OutputStatus;
     meaningPreserved?: boolean | null;
@@ -639,6 +641,12 @@ export interface OutputAttempt {
     completedAt?: number | null;
     /** 来源展示名（Phase 9；只用于 UI，不参与判分） */
     sourceLabel?: string;
+}
+export interface OutputFeedbackFailure {
+    stage: 'transport' | 'json' | 'contract' | 'quality';
+    issues: string[];
+    responseChars: number | null;
+    responseShape: unknown;
 }
 /** Communication Repair：用已知英语绕开不会的表达 */
 export interface OutputRepairRecord {
@@ -674,10 +682,38 @@ export interface PlanItem {
     targetGrammar?: string[];
     // Phase 5：阅读任务要恢复的会话（reading-continue）
     targetSessionId?: string;
+    // Daily focus：本任务实际承载的目标词/语法（只放真实 refs 与材料中出现的目标）
+    targetWordIds?: string[];
+    targetGrammarIds?: string[];
+    /**
+     * 任务开始/完成/跳过后的目标快照（version 1）。
+     * 一旦写入即受保护：refresh / regenerate 不得再改 refs、目标词/语法、session 或输出 spec。
+     */
+    targetLock?: PlanTaskTargetLock;
+    /**
+     * 输出任务的精确任务契约快照（version 1）。
+     * 待开始/恢复时直接复用，不再从今天可能已变化的候选里重建。
+     */
+    outputSpec?: OutputTaskSpec;
+    outputSpecVersion?: 1;
+    /** 任务不可再被预算/超时裁剪到低于该分钟数（模块最低覆盖） */
+    minMinutes?: number;
     startedAt?: number | null;
     completedAt?: number | null;
     actualMinutes?: number | null;
     replacedBy?: string | null;
+}
+/** PlanItem 目标快照：只描述任务已经锁定的真实绑定，不产生新的学习证据。 */
+export interface PlanTaskTargetLock {
+    version: 1;
+    at: number;
+    status: PlanItem['status'];
+    refs: string[];
+    targetWordIds: string[];
+    targetGrammarIds: string[];
+    targetSessionId?: string;
+    outputTaskId?: string;
+    outputSpec?: OutputTaskSpec;
 }
 export interface PlanAdjustment {
     at: number;
@@ -723,6 +759,60 @@ export interface DailyPlan {
     recovery?: unknown;
     calibration?: unknown;
     taskActions?: PlanEvent[];
+    /** 可选附加：今日教学重点；缺失时旧计划与旧备份保持可读 */
+    focus?: DailyPlanFocus;
+}
+export type PlanFocusWordSource = 'new-preview' | 'new-recall' | 'due-review' | 'weak-review' | 'closing-recall' | 're-entry-check' | 'mini-unit';
+export interface PlanFocusWord {
+    wordId: string;
+    en: string;
+    sources: PlanFocusWordSource[];
+    taskIds: string[];
+    recordIds: string[];
+    sessionIds: string[];
+    reps: number;
+    lastCorrect: boolean | null;
+    /** observed = 有真实作答/预览/曝光证据；inferred = 仅由选词规则推断 */
+    evidence: 'observed' | 'inferred';
+}
+export interface PlanFocusGrammar {
+    conceptId: string;
+    name: string;
+    sources: Array<'weak-evidence' | 'mini-unit' | 'sentence-task'>;
+    attempts: number;
+    errors: number;
+    topError: string;
+    basis: 'observed' | 'inferred';
+}
+export interface PlanFocusMaterial {
+    kind: 'sentence' | 'reading' | 'input';
+    taskId: string;
+    refId: string;
+    targetWordIds: string[];
+    targetGrammarIds: string[];
+    matchedBy: 'text-observed' | 'topic-observed' | 'none';
+    note: string;
+}
+export interface DailyPlanFocus {
+    /** 可选版本标记；缺失即旧计划，仍可读。 */
+    version?: 1;
+    builtAt: number;
+    miniUnitId: string;
+    miniUnitTheme: string;
+    words: PlanFocusWord[];
+    grammar: PlanFocusGrammar[];
+    materials: PlanFocusMaterial[];
+    aiTarget: { words: string[]; grammar: string[]; wordsIsDefault: boolean; grammarIsDefault: boolean };
+    evidence: {
+        recordIds: string[];
+        sessionIds: string[];
+        sentenceIds: string[];
+        passageIds: string[];
+        inputSessionIds: string[];
+        outputTaskId: string | null;
+    };
+    sourceTaskIds: string[];
+    notes: string[];
 }
 export interface MiniUnit {
     id: string;
@@ -1005,7 +1095,7 @@ export type InputSessionStatus = 'created' | 'active' | 'paused' | 'reflection' 
 export type InputProvenance = 'user_supplied' | 'official_subtitle' | 'manually_transcribed' | 'machine_generated_unverified' | 'unknown';
 export type InputVerification = 'unverified' | 'metadata_verified' | 'user_confirmed';
 export type InputSubtitleStatus = 'unknown' | 'none' | 'user_supplied' | 'official' | 'machine';
-export type InputContentType = 'youtube' | 'bilibili' | 'online_video' | 'documentary' | 'esports' | 'game_content' | 'series_clip' | 'article' | 'other';
+export type InputContentType = 'youtube' | 'bilibili' | 'online_video' | 'audio' | 'documentary' | 'esports' | 'game_content' | 'series_clip' | 'article' | 'other';
 export type InputEvidenceType = 'watching_exposure' | 'self_report' | 'transcript_reading' | 'independent_comprehension' | 'output_attempt';
 export interface CaptionCue {
     startMs: number;

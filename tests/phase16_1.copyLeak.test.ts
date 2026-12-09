@@ -71,6 +71,6 @@ test('展示映射表：只允许把内部值当键，不允许把内部值当�
 test('输入筛选的下拉标签覆盖全部枚举（不静默漏项）', async () => {
     const mod = await import('../src/uiLabels.ts');
     assert.deepEqual(Object.keys(mod.INPUT_STATUS_TEXT).sort(), ['archived', 'saved', 'used']);
-    assert.deepEqual(Object.keys(mod.INPUT_TYPE_TEXT).sort(), ['article', 'bilibili', 'documentary', 'esports', 'game_content', 'online_video', 'other', 'series_clip', 'youtube']);
+    assert.deepEqual(Object.keys(mod.INPUT_TYPE_TEXT).sort(), ['article', 'audio', 'bilibili', 'documentary', 'esports', 'game_content', 'online_video', 'other', 'series_clip', 'youtube']);
     for (const v of Object.values(mod.INPUT_TYPE_TEXT)) assert.ok(!/^[a-z_]+$/.test(v), `枚举仍是原值：${v}`);
 });

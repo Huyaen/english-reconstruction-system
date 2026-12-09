@@ -153,6 +153,11 @@ export function validateSentence(v: unknown, spec: SentenceSpec): {
             issues.push({ path: '$.structure', message: '必须是 { clauses: [...] } 或 null' });
         else {
             const clauses: NonNullable<SentenceTarget['structure']>['clauses'] = [];
+            const sourceWords = normalizeForCompare(sentence).match(/[a-z0-9'-]+/g) ?? [];
+            const grounded = (part: string) => {
+                const words = normalizeForCompare(part).match(/[a-z0-9'-]+/g) ?? [];
+                return words.length > 0 && sourceWords.some((_, offset) => words.every((word, i) => sourceWords[offset + i] === word));
+            };
             v.structure.clauses.slice(0, 6).forEach((c, i) => {
                 if (!isRecord(c)) {
                     issues.push({ path: `$.structure.clauses[${i}]`, message: '必须是对象' });
@@ -162,6 +167,8 @@ export function validateSentence(v: unknown, spec: SentenceSpec): {
                 const verb = str(c.verb, `$.structure.clauses[${i}].verb`, issues, 1, 120);
                 const object = typeof c.object === 'string' ? c.object.trim() : undefined;
                 const modifiers = Array.isArray(c.modifiers) ? c.modifiers.filter(x => typeof x === 'string').slice(0, 4) : undefined;
+                if ([subject, verb, ...(object ? [object] : []), ...(modifiers ?? [])].some(part => !grounded(part)))
+                    issues.push({ path: `$.structure.clauses[${i}]`, message: '结构提取必须取自实际句子。无法确定时留空。' });
                 clauses.push({ subject, verb, ...(object ? { object } : {}), ...(modifiers?.length ? { modifiers } : {}) });
             });
             structure = { clauses };

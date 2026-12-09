@@ -87,8 +87,8 @@ test('确定性检查：只报能确定的，span 必须能在原文找到', () 
     assert.equal(dropUngrounded(text, [{ ...r.spans[0]!, start: 999, end: 1002 }]).kept.length, 0);
     const long = 'word '.repeat(60) + '.';
     assert.ok(localChecks(long).spans.some(s => s.type === 'coherence'));
-    const noVerb = 'The big red car on the road.';
-    assert.ok(localChecks(noVerb).spans.some(s => s.type === 'missing_predicate' && s.confidence <= 0.5));
+    const ordinary = 'Rising temperatures affect sea level, and the effects extend to coastal communities.';
+    assert.deepEqual(localChecks(ordinary).findings, []);
     assert.equal(splitSentences('One. Two! Three?').length, 3);
 });
 test('最小纠错策略：优先 blocking/major，最多 3 条；重叠 span 只留一条', () => {

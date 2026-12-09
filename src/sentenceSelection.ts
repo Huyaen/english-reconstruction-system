@@ -10,6 +10,8 @@ import { GRAMMAR_TAXONOMY, GRAMMAR_CONFIG, conceptStates, grammarState, prerequi
 import { readStructure, structureMetrics } from './sentenceStructure.ts';
 import type { EnergyState } from './types.ts';
 import { sentenceConceptIds } from './sentenceGraphMap.ts';
+import { observedWordForms } from './textMatch.ts';
+import { buildLabPlan } from './sentenceLab.ts';
 function hash(s: string): number {
     let h = 2166136261;
     for (let i = 0; i < s.length; i++)
@@ -90,6 +92,13 @@ export interface SentenceSelectionInput {
     minKnownCoverage?: number;
     conceptDefs?: GrammarConceptDef[];
     preferConceptIds?: string[];
+    /** 今日真实选中的目标词 ID（new/due/weak/近期错误/Mini Unit）；只影响排序，不放松难度约束 */
+    preferWordIds?: string[];
+    /**
+     * 真实材料句（阅读原文 / provenance 可信的字幕正文）。
+     * 它们不写库，只作为本次选择的候选；与目标词的关联一律按正文重新观察。
+     */
+    materialSentences?: SentenceRecord[];
 }
 export interface SelectedSentence {
     record: SentenceRecord;
@@ -158,17 +167,29 @@ export function selectSentence(input: SentenceSelectionInput): SelectedSentence 
     const weakIds = weak.map(w => w.conceptId);
     const prefer = input.preferConceptIds ?? [];
     const miniUnitGrammar = input.miniUnit?.targetGrammar ?? [];
+    const focusWordIds = new Set(input.preferWordIds ?? []);
     const miniUnitWords = new Set(input.miniUnit?.targetWords ?? []);
+    const enById = new Map(input.words.map(w => [w.id, w.en]));
+    const focusEntries = [...focusWordIds]
+        .map(id => ({ id, en: enById.get(id) ?? '' }))
+        .filter(e => !!e.en);
+    const pool = sentencePool(input);
     const priorityConcepts = [...new Set([...prefer, ...miniUnitGrammar, ...weakIds])];
     const candidates: SelectedSentence[] = [];
-    for (const record of input.sentences) {
+    for (const record of pool) {
         if (usedToday(record, input.now))
             continue;
         const concepts = sentenceConceptIds(record);
         const difficulty = estimateDifficulty(record, input.words, concepts);
-        if (difficulty.unknownWordCount > maxUnknown)
+        const bodyHits = observedWordForms(record.text, focusEntries);
+        const guidedMaterial = bodyHits.length > 0 && input.energy !== 'low'
+            && input.maxUnknownWords === undefined && input.minKnownCoverage === undefined
+            && record.structureProvenance === 'heuristic'
+            && ['reading', 'real-material', 'user'].includes(record.sourceType)
+            && difficulty.tokenCount <= 22 && difficulty.unknownWordCount <= 8;
+        if (!guidedMaterial && (difficulty.unknownWordCount > maxUnknown || difficulty.knownCoverage < minCoverage))
             continue;
-        if (difficulty.knownCoverage < minCoverage)
+        if (!buildLabPlan(record, readStructure(record.structure, record.id, record.text).structure).steps.length)
             continue;
         const target = concepts.filter(c => priorityConcepts.includes(c));
         const readiness = target.length ? prerequisitesSatisfied(target[0], states, GRAMMAR_CONFIG.mastery.learning * 0.6, defs) : { ok: true, missing: [], blockedBy: [] };
@@ -179,6 +200,17 @@ export function selectSentence(input: SentenceSelectionInput): SelectedSentence 
             reasons.push('mini-unit-grammar');
         if (record.targetWordIds.some(w => miniUnitWords.has(w)))
             reasons.push('mini-unit-words');
+        // 今日目标词关联只认正文：元数据里写着、正文没有的，不算命中。
+        if (bodyHits.length)
+            reasons.push(`text-focus-words-${bodyHits.length}:${bodyHits.slice(0, 3).map(h => h.form).join('/')}`);
+        if (guidedMaterial)
+            reasons.push('guided-focus-from-source');
+        const declaredHits = record.targetWordIds.filter(id => focusWordIds.has(id));
+        if (declaredHits.length && !bodyHits.some(h => declaredHits.includes(h.id)))
+            reasons.push('declared-focus-words-not-in-text');
+        const material = record.sourceType === 'reading' || record.sourceType === 'real-material';
+        if (material)
+            reasons.push(`material-sentence:${record.sourceType}`);
         if (!target.length)
             reasons.push('no-weak-target:basic-structure');
         if (!readiness.ok)
@@ -189,7 +221,7 @@ export function selectSentence(input: SentenceSelectionInput): SelectedSentence 
             record,
             preTeach: difficulty.preTeach.map(w => ({ word: w, zh: glossaryOf(record)[w] ?? '' })),
             targetGrammar: target.length ? target : concepts.slice(0, 1),
-            targetWords: [...record.targetWordIds],
+            targetWords: bodyHits.length ? bodyHits.map(h => h.en) : [...record.targetWordIds],
             estimatedDifficulty: difficulty.score,
             difficulty,
             learningReasons: reasons,
@@ -209,6 +241,12 @@ export function selectSentence(input: SentenceSelectionInput): SelectedSentence 
         score += c.targetGrammar.filter(t => weakIds.includes(t)).length * 2.2;
         score += c.learningReasons.includes('mini-unit-grammar') ? 1.2 : 0;
         score += c.learningReasons.includes('mini-unit-words') ? 0.8 : 0;
+        // 正文真实命中今日目标词：这是“今天练的词真的出现在这句里”的唯一依据。
+        const bodyHits = observedWordForms(c.record.text, focusEntries).length;
+        score += bodyHits * 2.5;
+        // 真实材料句（你刚读过的原文）在同分情况下优先：它是真正的语境句，不是教学句。
+        if (c.learningReasons.some(r => r.startsWith('material-sentence:')))
+            score += bodyHits ? 1.2 : 0.3;
         score += (1 - Math.abs(c.estimatedDifficulty - (1 + energyBias * 1.6))) * 1.4;
         score += (c.difficulty.knownCoverage - 0.75) * 2;
         score += c.conceptReadiness.ok ? 0.6 : -0.4;
@@ -216,8 +254,10 @@ export function selectSentence(input: SentenceSelectionInput): SelectedSentence 
         if (c.record.structureProvenance === 'gold')
             score += 0.5;
         score -= Math.min(1, c.record.usedCount / 5);
-        return { c, score };
+        return { c, score, hasFocusWord: bodyHits > 0 };
     }).sort((a, b) => {
+        if (a.hasFocusWord !== b.hasFocusWord)
+            return Number(b.hasFocusWord) - Number(a.hasFocusWord);
         if (b.score !== a.score)
             return b.score - a.score;
         const ka = hash(`sel|${input.now % 86400000}|${a.c.record.id}`), kb = hash(`sel|${input.now % 86400000}|${b.c.record.id}`);
@@ -225,11 +265,19 @@ export function selectSentence(input: SentenceSelectionInput): SelectedSentence 
     });
     return scored[0].c;
 }
+/** 句池 = 已入库句 + 真实材料句（材料句不写库，只参与本次选择）。 */
+function sentencePool(input: SentenceSelectionInput): SentenceRecord[] {
+    return [...input.sentences, ...(input.materialSentences ?? [])];
+}
 export function selectSentenceBatch(input: SentenceSelectionInput, count: number): SelectedSentence[] {
     const out: SelectedSentence[] = [];
     const used = new Set<string>();
     for (let i = 0; i < count; i++) {
-        const pick = selectSentence({ ...input, sentences: input.sentences.filter(s => !used.has(s.id)) });
+        const pick = selectSentence({
+            ...input,
+            sentences: sentencePool(input).filter(s => !used.has(s.id)),
+            materialSentences: [],
+        });
         if (!pick)
             break;
         used.add(pick.record.id);
@@ -268,10 +316,11 @@ export function planSentenceTasks(input: SentencePlanInput): SentenceTaskDescrip
     const states: GrammarConceptState[] = conceptStates(defs, input.grammarAttempts, now);
     const out: SentenceTaskDescriptor[] = [];
     const usedIds = new Set<string>();
-    if (!input.sentences.length || input.availableMinutes < 3)
+    const pool = sentencePool(input);
+    if (!pool.length || input.availableMinutes < 3)
         return out;
     const pick = (kind: SentenceTaskKind, prefer: string[], sentences: number, minutesPerSentence: number, priority: number, critical: boolean, flexible: boolean, reasons: string[], allowFallbackGrammar: string[]): SentenceTaskDescriptor | null => {
-        const selected = selectSentenceBatch({ ...input, preferConceptIds: prefer, sentences: input.sentences.filter(s => !usedIds.has(s.id)) }, sentences);
+        const selected = selectSentenceBatch({ ...input, preferConceptIds: prefer, sentences: pool.filter(s => !usedIds.has(s.id)), materialSentences: [] }, sentences);
         if (!selected.length)
             return null;
         for (const s of selected)
@@ -287,6 +336,7 @@ export function planSentenceTasks(input: SentencePlanInput): SentenceTaskDescrip
             reasons: [
                 ...reasons,
                 ...selected.slice(0, 1).map(s => s.difficulty.reasons.slice(0, 2).join(' · ')),
+                ...selected.slice(0, 1).flatMap(s => s.learningReasons.filter(r => r.startsWith('text-focus-words-') || r.startsWith('material-sentence:'))),
                 `sentences-${selected.length}`,
             ].filter(Boolean),
             priority,
@@ -312,12 +362,12 @@ export function planSentenceTasks(input: SentencePlanInput): SentenceTaskDescrip
         out.push(basic);
     // 3) 难句复习：最近做过但未独立的句子（错误复现）
     const reviewCandidates = (input.sentenceAttempts ?? [])
-        .filter(a => a.structureCorrect === false && a.sentenceId && input.sentences.some(s => s.id === a.sentenceId))
+        .filter(a => a.structureCorrect === false && a.sentenceId && pool.some(s => s.id === a.sentenceId))
         .slice(0, 6)
         .map(a => a.sentenceId!);
     if (reviewCandidates.length) {
-        const sentences = input.sentences.filter(s => reviewCandidates.includes(s.id));
-        const selected = selectSentenceBatch({ ...input, sentences, preferConceptIds: [] }, 1);
+        const sentences = pool.filter(s => reviewCandidates.includes(s.id));
+        const selected = selectSentenceBatch({ ...input, sentences, materialSentences: [], preferConceptIds: [] }, 1);
         if (selected.length && !usedIds.has(selected[0].record.id)) {
             usedIds.add(selected[0].record.id);
             out.push({

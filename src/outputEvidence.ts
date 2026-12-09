@@ -23,33 +23,53 @@ export interface ExtractInput {
 export function evidenceKey(attemptId: string, wordId: string): string {
     return `${attemptId}:${wordId}`;
 }
+/**
+ * 只有真正看过这段文字并给出判断的反馈，才能支撑“用对了”；
+ * AI 不可用时的本地确定性检查（promptVersion=local@0）只查格式，不能给词义/用法背书。
+ */
+function isQualifiedAssessment(feedback: OutputFeedback | null | undefined): feedback is OutputFeedback {
+    return !!feedback && feedback.promptVersion !== 'local@0' && feedback.meaningAssessment !== 'unavailable';
+}
+/** 反馈条目是否指向这个目标词：id 或英文词都认（模型常回填英文词而不是 id） */
+function spanTargetsWord(span: OutputFeedback['corrections'][number], word: EvidenceWord): boolean {
+    const token = span.targetWordId ?? null;
+    if (!token)
+        return false;
+    const t = String(token).trim().toLowerCase();
+    return t === word.id.toLowerCase() || t === word.en.trim().toLowerCase();
+}
 export function extractProductiveEvidence(input: ExtractInput): ProductiveEvidence[] {
     const now = input.now ?? Date.now();
     const text = String(input.text ?? '');
     const out: ProductiveEvidence[] = [];
-    const spans = input.feedback ? [...input.feedback.priorityIssues, ...input.feedback.corrections] : [];
+    const feedback = isQualifiedAssessment(input.feedback) ? input.feedback : null;
+    const spans = feedback ? [...feedback.priorityIssues, ...feedback.corrections] : [];
+    const helped = input.independence.assisted || input.independence.copied;
+    const independent = input.independence.independent && !helped;
     for (const w of input.words) {
         const hit = findWord(text, w.en);
         if (!hit)
             continue;
-        const related = spans.filter(s => s.targetWordId === w.id || (s.type === 'vocabulary_choice' && s.original.toLowerCase().includes(w.en.toLowerCase())));
+        const related = spans.filter(s => spanTargetsWord(s, w) || (s.type === 'vocabulary_choice' && s.original.toLowerCase().includes(w.en.toLowerCase())));
         const wrong = related.some(s => s.severity === 'blocking' || s.severity === 'major');
-        const questionable = related.length > 0 && !wrong;
+        const questionable = related.some(s => s.severity !== 'style' && s.severity !== 'major' && s.severity !== 'blocking');
+        const confirmed = feedback?.confirmedTargetWords?.some(word => word.toLowerCase() === w.en.toLowerCase());
         const source: ProductiveEvidenceSource = input.transfer ? 'output_transfer'
             : input.delayed ? 'output_delayed'
                 : input.independence.copied ? 'output_copied'
-                    : input.independence.independent ? 'output_independent' : 'output_assisted';
+                    : independent ? 'output_independent' : 'output_assisted';
+        // 没被任何有资格的评估核对过的“出现过”，只能算 questionable：出现≠用对
         out.push({
             id: evidenceKey(input.attemptId, w.id),
             wordId: w.id,
             outputAttemptId: input.attemptId,
             textSpan: hit.word,
             context: sentenceAround(text, hit.start, hit.end),
-            independent: input.independence.independent,
+            independent,
             assisted: input.independence.assisted,
             copied: input.independence.copied,
-            correctness: wrong ? 'wrong' : (questionable || (input.independence.copied && related.length === 0)) ? 'questionable' : 'correct',
-            confidence: input.independence.independent ? 0.45 : input.independence.assisted ? 0.3 : 0.1,
+            correctness: wrong ? 'wrong' : (questionable || !confirmed || input.independence.copied) ? 'questionable' : 'correct',
+            confidence: independent ? 0.45 : input.independence.assisted ? 0.3 : 0.1,
             evidenceSource: source,
             at: now,
         });
@@ -113,7 +133,7 @@ export function productiveDelta(e: ProductiveEvidence): number {
     if (e.correctness === 'wrong')
         return -0.06;
     if (e.correctness === 'questionable')
-        return e.independent ? 0.02 : 0;
+        return 0;
     const base = e.evidenceSource === 'output_transfer' ? 0.12
         : e.evidenceSource === 'output_delayed' ? 0.1
             : e.evidenceSource === 'output_independent' ? 0.08 : 0.02;
@@ -183,7 +203,7 @@ export function candidateWeaknesses(attempt: OutputAttempt, now = Date.now()): C
     if ((attempt.supportLevel ?? 0) >= 3)
         out.push({ kind: 'support', refId: 'support', weight: 0.2, reason: `最近一次表达需要 L${attempt.supportLevel} 辅助`, at: now });
     const fb = attempt.feedback;
-    if (!fb)
+    if (!isQualifiedAssessment(fb))
         return out;
     for (const id of fb.grammarConceptIds)
         out.push({ kind: 'grammar', refId: id, weight: 0.3, reason: 'AI 疑似语法错误（未验证）', at: now });

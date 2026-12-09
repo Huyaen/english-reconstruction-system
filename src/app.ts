@@ -57,7 +57,7 @@ import { filterLibrary, setLibraryStatus } from './inputLibrary.ts';
 import { recommendInputs } from './inputRecommendation.ts';
 import { inputAnalytics } from './inputEvidence.ts';
 import { inputHubPage, inputSessionPage } from './inputView.ts';
-import { selectOutputTasks } from './outputSelection.ts';
+import { selectOutputTasks, outputTaskForSession } from './outputSelection.ts';
 import { countWords as outputWords } from './outputTask.ts';
 import { buildSupportHint, recordSupport, emptySupport } from './outputScaffolding.ts';
 import { outputHubPage, outputSessionPage, type HandoffCard } from './outputView.ts';
@@ -90,11 +90,11 @@ import { difficultSentenceRecord, PROBLEM_TYPE_LABELS, returnTarget, type LabRet
 import { computeReadingMetrics, computeReadingTrend, targetDifficultyBand } from './readingAnalytics.ts';
 import { queryLibrary, savePassage, saveReadingProgress, latestOpenSession, passageOf, type LibraryQuery } from './readingStore.ts';
 import { importPanelHTML, previewHTML, coldTestHTML, readerHTML, rereadHTML, aiExercisesHTML, wholeTextHTML, resultHTML, studyWordsHTML, esc as resc, sourceLabel } from './readingView.ts';
-import { openDB, getDB, loadData, replaceData, saveSettings, putItems, saveAnswer, savePreview, backup, validateBackup, emptyData } from './db.ts';
+import { openDB, getDB, loadData, replaceData, saveImportedBook, saveSettings, putItems, saveAnswer, savePreview, backup, validateBackup, emptyData } from './db.ts';
 import { originNotice, type OriginNotice } from './origin.ts';
 import { checkDataIntegrity, integritySummary } from './integrity.ts';
 import { makeWord, uid, labels, priority, priorityGrade, shuffle, question, validSettings, validNewWordGoal } from './core.ts';
-import { parseFile, parseText, exportWords, type Parsed } from './import.ts';
+import { autoColumns, bookImportDecision, exportWords, parseTable, readImportFile, textWorkbook, type ImportField, type Parsed, type WorkbookInspection } from './import.ts';
 import { newSession, answer } from './quiz.ts';
 import { summary, trend, isWeak, recordStats, dayKey } from './stats.ts';
 import { analyze, analysisPayload, endpoint } from './ai.ts';
@@ -102,7 +102,7 @@ import { applyPreview, isForgotten, isUnseen, lifecycleOf, LIFECYCLE_LABELS, rec
 import { buildNewWordQueue, recommendedNewWordCount } from './pools.ts';
 import { effectiveDue, fsrsRetrievability, hasFsrsHistory } from './fsrs.ts';
 import { $, esc, pct, seconds, date, toast, download, modal, closeModal, on } from './ui.ts';
-import { applyPlanAction, buildReplacement, calibrateAfterRecall, createDailyPlan, firstAttemptedOn, evaluateRecallSession, latestLearningAt, moduleCapabilities, MODULES, planProgress, regenerateRemaining, PLANNER_CONFIG, TASK_LABELS, type PlannerInput, type RecallCandidate } from './planner.ts';
+import { applyPlanAction, buildReplacement, calibrateAfterRecall, createDailyPlan, firstAttemptedOn, evaluateRecallSession, handoffCompletedToOutput, latestLearningAt, moduleCapabilities, MODULES, planProgress, refreshPlanFocus, regenerateRemaining, PLANNER_CONFIG, TASK_LABELS, type PlannerInput, type RecallCandidate } from './planner.ts';
 import type { StepEvaluation } from './sentenceLab.ts';
 import { loadPlan, savePlan, StalePlanError } from './plannerStore.ts';
 // —— Phase 12 Full Integration：Today 计划唯一执行契约 ——
@@ -114,6 +114,7 @@ import { EVIDENCE_LABELS, STEP_LABELS, SUPPORT_LABELS, MAX_SUPPORT_LEVEL, buildL
 import { applyEvidence, justInTimeCard, stepConceptMap, type AttemptDraft } from './sentenceEvidence.ts';
 import { aiGenerationNotice, curatedSentenceRecords, sentenceGenerationFallback, sourceCapabilities, userSentenceRecord } from './sentenceSources.ts';
 import { SENTENCE_TASK_LABELS, selectSentenceBatch } from './sentenceSelection.ts';
+import { materialSentenceRecords } from './sentenceMaterial.ts';
 import { AI_DEFAULT_GRAMMAR, aiTargetPlan, topConfusion, targetRowText, type AiGrammarTarget, type AiTargetPlan } from './aiTargets.ts';
 import { STRUCTURE_TRUST_REASON_TEXT, assessStructureTrust, unverifiedStructureNote, type StructureTrustAssessment } from './sentenceTrust.ts';
 import { sentenceConceptIds, sentenceConceptNames, sentencesForConcept } from './sentenceGraphMap.ts';
@@ -217,6 +218,7 @@ let readView: ReadView = 'library';
 let readSideOpen = typeof window !== 'undefined' && window.matchMedia ? !window.matchMedia('(max-width: 980px)').matches : true;
 /** 用户是否手动开合过辅助面板；没有时由视口宽度决定默认值。 */
 let readSideToggled = false;
+let readFocus = false;
 let sheetEscBound = false;
 let sideResizeBound = false;
 let readPassage: Passage | null = null;
@@ -290,10 +292,10 @@ function shell() {
     $('#app').innerHTML = `<a class="skip-link" href="#main">跳到主要内容</a>
 <div class="app-shell">
   <header class="ink-masthead">
-    <a class="brand" href="#">词间 <small>REHEARSAL</small></a>
+    <a class="brand" href="#"><span>词间</span><small>墨序 <i lang="en">Ink &amp; Type Studio</i></small></a>
     <nav aria-label="主导航">${nav(primary)}</nav>
     <details class="ink-more"><summary class="${moreActive ? 'is-current' : ''}">更多</summary><nav aria-label="其他学习入口">${nav(more)}</nav></details>
-    <button id="theme" class="text-button" aria-label="切换深浅色">${data.settings.theme === 'light' ? '深色' : '浅色'}</button>
+    <button id="theme" class="text-button" title="切换主题">${data.settings.theme === 'light' ? '深色' : '浅色'}</button>
   </header>
   <div class="workspace">
     <main id="main" tabindex="-1"></main>
@@ -330,6 +332,7 @@ function paint(): void {
         /* 非浏览器实现（测试环境）忽略 */
     }
     inkMotion.mount(document.querySelector<HTMLElement>('#main'));
+    if (page === 'home') inkMotion.today(document.querySelector<HTMLElement>('[data-today-headline]'), document.querySelector<HTMLElement>('[data-today-progress]'));
 }
 function title(kicker: string, title: string, sub: string, action = '') {
     // 15h 复核：eyebrow 原本压在 h1 上方，占掉标题上的黄金位，且检测器判 kicker-above-heading。
@@ -465,7 +468,7 @@ function bindCatchup() {
 function home() {
     const s = summary(data), unfinished = data.sessions.find(x => !x.ended);
     $('#main').innerHTML = `<div class="today">
-  ${todayHero(s)}
+  ${todayHero()}
   ${todaySection()}
   <div class="metrics" data-stagger>
     ${metricNum('今天答了', s.today.attempts, '题 · 涉及 ' + s.today.unique + ' 个词', 'today-attempts')}
@@ -491,6 +494,10 @@ function home() {
   </div>
 </div>`;
     on('#import', 'click', importDialog);
+    on('#today-ai', 'click', () => {
+        setPage('sentence');
+        document.querySelector<HTMLElement>('#ai-sentence-panel h2')?.focus();
+    });
     bindPlan();
     pulseJustCompleted();
     on('#hero-adjust', 'click', planAdjustDialog);
@@ -502,30 +509,32 @@ function home() {
     document.querySelectorAll<HTMLElement>('[data-mode]').forEach(b => b.onclick = () => { startMode(b.dataset.mode!).catch(e => toast(e.message)); });
 }
 /** 今日 Hero：整页只有一个主角任务，其余信息退到清单里。 */
-function todayHero(s: ReturnType<typeof summary>): string {
+function todayHero(): string {
     const plan = todayPlan;
     const next = plan ? nextOpenTask(plan) : null;
     const progress = plan ? planProgress(plan) : null;
     const done = !!plan && !next;
-    const headline = done ? '今天的任务做完了。' : plan ? `今天还剩 ${progress!.remainingMinutes} 分钟。` : '今天想学多久？';
-    const sub = done
-        ? '记录都留着。明天再答一遍，就知道还记得多少。'
-        : next
-            ? `先做这一项，因为${esc(humanReasons(next.reason) || '这是今天计划中的当前任务')}。`
-            : '选一段今天真的能空出来的时间。';
-    const label = next ? esc(next.label ?? TASK_LABELS[next.kind ?? ''] ?? next.kind ?? '下一项') : '';
-    const body = next
-        ? `<div class="hero-next is-enter"><div class="next-copy"><span class="next-meta">下一项 · ${esc(moduleName(taskModule(next)))} · ${next.minutes} 分钟</span><b class="next-title">${label}</b><span class="next-note">${esc(taskTargetLabel(next))}</span></div><button id="start-today" class="primary hero-start">${next.status === 'started' ? '继续这一项' : '开始今天的训练'}</button></div>`
-        : done
-            ? `<div class="hero-next is-done"><div class="next-copy"><b class="next-title">今天的计划已完成 ${progress!.done}/${progress!.total}</b><span class="next-note">做完的都记着。跳过或替换的任务不算练习记录。</span></div><button id="hero-adjust" class="text-button">调整计划</button></div>`
-            : `<div class="hero-next is-empty"><div class="next-copy"><b class="next-title">还没有今天的计划</b><span class="next-note">在下面选好时间，生成后这里会显示第一项。</span></div></div>`;
-    const preview = next?.kind === 'new-preview';
-    const english = done ? 'let it rest.' : preview ? 'give it meaning.' : next ? (next.status === 'started' ? 'pick it up.' : 'before the answer.') : 'make time to learn.';
+    const headline = next ? esc(next.label ?? TASK_LABELS[next.kind ?? ''] ?? next.kind ?? '下一项')
+        : done ? '今天的任务做完了' : '安排今天的学习';
+    const reason = next ? humanReasons(next.reason) || '按今天的计划顺序练习。' : '按今天可用的时间安排练习。';
+    const taskMeta = next ? `${esc(moduleName(taskModule(next)))} · ${next.minutes} 分钟 · ${esc(taskTargetLabel(next))}` : '';
+    const weak = aiWeakWords();
     return `<section class="today-hero ink-hero${done ? ' is-complete' : ''}">
-  <div class="ink-hero-meta"><span>今日学习</span><span>${plan ? `${plan.availableMinutes} 分钟 · ${energyLabel(plan.energyState)}` : '还未生成计划'}</span></div>
   <div class="ink-hero-stage">
-    <h1 class="ink-headline">${preview ? '先认识新词，' : next ? '先试着回忆，' : done ? '今天学到这里，' : '今天想学多久？'}<em data-ink-word lang="en">${english}</em>${preview ? '再试着回忆。' : next ? '再看答案。' : done ? '下次，再提取。' : '从一项开始。'}</h1>
-    <div class="ink-hero-note"><p>${headline}</p><p>${sub}</p>${body}<button id="import" class="text-button">＋ 导入词书</button></div>
+    <div class="ink-hero-note">
+      <h1 class="ink-headline" data-today-headline>${headline}</h1>
+      ${taskMeta ? `<p class="today-task-meta">${taskMeta}</p>` : ''}
+      ${reason ? `<p>${esc(reason)}</p>` : ''}
+      <div class="hero-next">
+        ${next ? `<button id="start-today" class="primary hero-start">${next.status === 'started' ? '继续这一项' : '开始这一项'}</button>` : ''}
+        ${done ? '<button id="hero-adjust" class="secondary">调整计划</button>' : ''}
+        <button id="import" class="text-button">导入词书</button>
+      </div>
+    </div>
+    ${progress && plan ? `<div class="today-brief">
+      <div class="today-progress"><strong data-today-progress>${progress.done}<small> / ${progress.total}</small></strong><span>今日已完成<br>余 ${progress.remainingMinutes} 分钟</span><progress value="${progress.done}" max="${Math.max(1, progress.total)}" aria-label="今日任务进度"></progress></div>
+      ${weak.length ? `<div class="today-coach"><b>AI 定向练习</b><p>从你的薄弱词选材：<span lang="en">${weak.map(w => esc(w.en)).join(' · ')}</span></p><button id="today-ai" class="text-button">查看定向练习</button></div>` : ''}
+    </div>` : ''}
   </div>
 </section>`;
 }
@@ -631,6 +640,7 @@ async function previewAnswer(result: PreviewResult) {
 function previewDone() {
     const done = previewWords.slice(0, previewIndex);
     const remain = previewWords.length - previewIndex;
+    const plannedPreview = !!(taskExecution && taskExecution.kind === 'new-preview');
     let completion: Promise<boolean> | undefined;
     if (taskExecution && taskExecution.kind === 'new-preview') {
         const exec = taskExecution;
@@ -646,10 +656,16 @@ function previewDone() {
     shell();
     $('#main').innerHTML = title('预览完成', '新词过完了', `看了 ${done.length} 个词，${remain} 个留到下次。`) + `<div class="actions"><button id="recall-now" class="primary" ${done.length ? '' : 'disabled'}>开始回忆测试（${done.length} 词）</button><button id="back-home" class="secondary">返回首页</button></div><p class="hint">预览只是先认识一下，回忆测试才算真的记住了。没看过的新词不会进测试。</p>`;
     on('#recall-now', 'click', async e => {
-        if (manualNewWordGoal() === null) { await startMode('previewed-recall', done); return; }
+        // 计划内的预览必须走计划里的 new-recall（依赖已完成）；只有未计划预览才允许独立回忆。
+        if (!plannedPreview && manualNewWordGoal() === null) { await startMode('previewed-recall', done); return; }
         const button = e.currentTarget as HTMLButtonElement;
         button.disabled = true;
-        await completion;
+        const completed = completion ? await completion : true;
+        if (!completed) {
+            toast('预览还没有被记为完成；先回今日计划查看原因');
+            if (button.isConnected) button.disabled = false;
+            return;
+        }
         if (!button.isConnected) return;
         const task = openNewTask('new-recall');
         if (task) await startPlanTask(task.id);
@@ -765,7 +781,7 @@ function startSpelling(explicit?: Word[], assistedRound = false) {
     practice.render();
 }
 async function startSession(s: StudySession) { if (s.mode === 'catchup' && (!currentCatchup() || s.catchupPlanAt !== currentCatchup()!.createdAt)) { await beginCatchup(); return; } active = s; enterPage('quiz'); shell(); await showQuestion(); }
-async function showQuestion(previousCorrect = false) {
+async function showQuestion(previousCorrect: string | false = false) {
     inkMotion.reset();
     stopPronunciation();
     stopTimer();
@@ -801,7 +817,7 @@ async function showQuestion(previousCorrect = false) {
         inkMotion.mount($('#main'));
         inkMotion.beat(document.querySelector<HTMLElement>('.answers'), 'enter');
         if (previousCorrect) {
-            $('#feedback').textContent = '上一题答对 · 已保存';
+            $('#feedback').textContent = previousCorrect;
             inkMotion.beat(document.querySelector<HTMLElement>('.quiz-progress'), 'right');
         }
         document.querySelectorAll<HTMLButtonElement>('[data-answer]').forEach(b => b.onclick = () => { void submit(b.dataset.answer!, 'answer'); });
@@ -861,17 +877,30 @@ async function submit(selectedId: string | null, reason: ReviewRecord['reason'])
         return;
     }
     active = result.session;
+    const previous = wordMap.get(selectedId ?? '');
+    const optionText = (word: Word) => s.question!.direction === 'en-zh' ? word.zh : word.en;
+    const selected = previous ? optionText(previous) : reason === 'timeout' ? '未作答' : '不知道';
+    const due = effectiveDue(result.word, data.settings.schedulingAuthority);
+    const schedule = due > 0 ? `已加入复习 · ${date(due)}` : '暂无复习日期';
+    const verdict = `记忆判定：${labels[result.record.after]} · ${schedule}`;
     if (result.record.correct) {
         busy = false;
-        await showQuestion(true);
+        await showQuestion(`上一题答对：${selected} · ${verdict}`);
         return;
     }
     feedback = true;
     busy = false;
     answers?.setAttribute('aria-busy', 'false');
-    document.querySelectorAll<HTMLButtonElement>('.answer').forEach(b => { b.disabled = true; b.classList.toggle('correct', b.dataset.answer === w.id); b.classList.toggle('is-correct', b.dataset.answer === w.id); b.classList.toggle('wrong', b.dataset.answer === selectedId); b.classList.toggle('is-wrong', b.dataset.answer === selectedId); });
+    document.querySelectorAll<HTMLButtonElement>('.answer').forEach(b => {
+        b.disabled = true;
+        if (b.dataset.answer === w.id) b.classList.add('correct', 'is-correct');
+        if (b.dataset.answer === selectedId) b.classList.add('wrong', 'is-wrong');
+    });
     $('#unknown').setAttribute('disabled', '');
-    $('#feedback').innerHTML = `<div class="answer-feedback bad" role="status"><div class="feedback-copy"><strong>${esc(w.en)} · ${esc(w.zh)}</strong>${speechControls(w.en)}<span>${reason === 'timeout' ? '没来得及答' : reason === 'unknown' ? '记成不会，已加入复习' : '答错了，已记下来'} · ${seconds(result.record.ms)}</span></div><button id="next" class="primary">下一题 <kbd>Enter</kbd></button></div>`;
+    $('#feedback').innerHTML = `<div class="answer-feedback bad">
+      <div class="feedback-copy"><strong>${reason === 'timeout' ? '没来得及答' : reason === 'unknown' ? '标为不知道' : '这题答错了'}</strong>${speechControls(w.en)}
+        <dl><div><dt>你的选择</dt><dd>${esc(selected)}</dd></div><div><dt>正确答案</dt><dd>${esc(optionText(w))}</dd></div></dl><p>${esc(verdict)}</p>
+      </div><button id="next" class="primary">下一题 <kbd>Enter</kbd></button></div>`;
     on('#next', 'click', nextQuestion);
     inkMotion.beat(picked ?? document.querySelector<HTMLElement>('#feedback'), reason === 'answer' ? 'wrong' : 'neutral');
     if (data.settings.feedback >= 0)
@@ -1085,49 +1114,181 @@ function wordDetail(w: Word) {
 }
 function exportDialog(ws: Word[]) { modal(`<h2>导出 ${ws.length} 个单词</h2><p>导出当前筛选出来的词。要换设备，请用设置里的完整备份。</p><div class="actions">${['txt', 'csv', 'xlsx'].map(ext => `<button data-export="${ext}" class="secondary">${ext.toUpperCase()}</button>`).join('')}</div>`); document.querySelectorAll<HTMLElement>('[data-export]').forEach(b => b.onclick = () => { download(exportWords(ws, b.dataset.export!), '词间词表.' + b.dataset.export); closeModal(); }); }
 function importDialog() {
+    let workbook: WorkbookInspection | null = null;
+    let sheetIndex = 0;
+    let headerChoice: 'auto' | 'none' | number = 'auto';
+    let columns: Partial<Record<ImportField, number>> = {};
     let parsed: Parsed | null = null;
-    modal(`<h2>导入你的词书</h2><p>支持 TXT、CSV、XLSX、JSON；Excel 只读第一个工作表。</p><label>词书名称<input id="import-name" placeholder="例如：高中核心词汇" maxlength="100"></label><label class="file-box">选择词书文件<input id="import-file" type="file" accept=".txt,.csv,.tsv,.xlsx,.xls,.json"></label><details><summary>也可以直接粘贴词表</summary><textarea id="paste-words" rows="6" placeholder="abandon 放弃&#10;adequate 充足的"></textarea><button id="parse-paste" class="secondary">预览粘贴内容</button></details><div id="import-preview"></div><div class="actions"><button id="import-confirm" class="primary" disabled>确认导入</button></div>`);
-    const preview = (p: Parsed) => { parsed = p; $('#import-preview').innerHTML = `<p><b>${p.rows.length}</b> 个有效词 · ${p.duplicates} 个重复已跳过 · ${p.errors.length} 个格式问题</p><div class="preview-list">${p.rows.slice(0, 8).map(r => `<div><b>${esc(r.en)}</b><span>${esc(r.zh)}</span></div>`).join('')}</div>${p.errors.length ? `<details><summary>查看格式问题</summary><pre>${esc(p.errors.slice(0, 100).join('\n'))}</pre></details>` : ''}<p class="hint">同一个英文词只保留第一条。每本词书的进度分开记。</p>`; $<HTMLButtonElement>('#import-confirm').disabled = !p.rows.length; };
-    on('#import-file', 'change', async () => {
-        parsed = null;
-        $<HTMLButtonElement>('#import-confirm').disabled = true;
-        const f = $<HTMLInputElement>('#import-file').files?.[0];
-        if (!f)
+    let parseError = '';
+    let fileName = '';
+    const fields: Array<{ key: ImportField; label: string }> = [
+        { key: 'en', label: '英文' }, { key: 'zh', label: '中文释义' }, { key: 'pos', label: '词性' },
+        { key: 'phonetic', label: '音标' }, { key: 'example', label: '例句' }, { key: 'collocation', label: '搭配' },
+        { key: 'difficulty', label: '等级' }, { key: 'tags', label: '标签' },
+    ];
+    const currentRows = (): unknown[][] => workbook ? workbook.sheets[sheetIndex]?.rows ?? [] : [];
+    const auto = (): ReturnType<typeof autoColumns> => autoColumns(currentRows());
+    const headerRowValue = (): number | null => headerChoice === 'none' ? null : headerChoice === 'auto' ? auto().headerRow : headerChoice;
+    const recompute = () => {
+        parseError = '';
+        const rows = currentRows();
+        if (!rows.length) {
+            parsed = null;
             return;
-        $('#import-preview').textContent = '正在读取词书…';
-        if (!$<HTMLInputElement>('#import-name').value)
-            $<HTMLInputElement>('#import-name').value = f.name.replace(/\.[^.]+$/, '');
+        }
         try {
-            preview(await parseFile(f));
+            parsed = parseTable(rows, {
+                headerRow: headerChoice === 'auto' ? undefined : headerRowValue(),
+                columns: Object.keys(columns).length ? columns : undefined,
+                sheetName: workbook?.sheets[sheetIndex]?.name ?? '',
+            });
         }
         catch (e) {
-            $('#import-preview').textContent = '未能解析文件';
-            throw e;
+            parsed = null;
+            parseError = e instanceof Error ? e.message : String(e);
         }
-    });
-    on('#parse-paste', 'click', () => preview(parseText($<HTMLTextAreaElement>('#paste-words').value, 'txt')));
-    on('#import-confirm', 'click', async () => {
-        if (!parsed?.rows.length)
-            return;
-        const name = $<HTMLInputElement>('#import-name').value.trim() || '我的词书';
-        $<HTMLButtonElement>('#import-confirm').disabled = true;
-        const book = { id: uid(), name, created: Date.now() };
-        const words = parsed.rows.map((r, i) => makeWord(r, book.id, i));
-        const next = { ...data, books: [...data.books, book], words: [...data.words, ...words] };
-        try {
-            await replaceData(next);
-            data = next;
-            reindex();
-            closeModal();
-            render();
-            toast(`已导入 ${words.length} 个单词`);
-            navigator.storage?.persist?.().catch(() => false);
-        }
-        catch (e) {
-            $<HTMLButtonElement>('#import-confirm').disabled = false;
-            throw e;
-        }
-    });
+    };
+    const columnSelect = (field: ImportField, label: string): string => {
+        const row = headerRowValue();
+        const width = Math.max(1, ...currentRows().slice(0, 30).map(r => r.length));
+        const effective = Object.keys(columns).length ? columns : auto().columns;
+        const options = Array.from({ length: width }, (_, i) => {
+            const head = row === null ? '' : String(currentRows()[row]?.[i] ?? '').trim();
+            const selected = effective[field] === i ? ' selected' : '';
+            return `<option value="${i}"${selected}>第 ${i + 1} 列${head ? ` · ${esc(head)}` : ''}</option>`;
+        }).join('');
+        const none = effective[field] === undefined ? ' selected' : '';
+        return `<label>${label}<select data-import-col="${field}"><option value="-1"${none}>不导入</option>${options}</select></label>`;
+    };
+    const diagnosticsHTML = (): string => {
+        if (parseError)
+            return `<div class="ai-error"><strong>列映射需要确认</strong><p>${esc(parseError)}</p></div>`;
+        if (!parsed)
+            return '<p class="hint">选择文件或粘贴词表后，这里会显示真实列映射和计数。</p>';
+        const d = parsed.diagnostics;
+        const map = (field: ImportField) => d.mapping[field] ? `${esc(d.mapping[field]!.header)}（第 ${d.mapping[field]!.column + 1} 列）` : '未导入';
+        const name = ($<HTMLInputElement>('#import-name')?.value ?? '').trim() || '我的词书';
+        const decision = bookImportDecision({ name, rows: parsed.rows }, data.books, data.words);
+        return `<div class="import-diagnostic">
+  <p><b>实际映射</b>：英文 ${map('en')} · 中文 ${map('zh')} · 词性 ${map('pos')}</p>
+  <p><b>${parsed.rows.length}</b> 个有效词 · 唯一英文 ${d.uniqueEnglish} · 重复跳过 ${d.exactDuplicates + d.redundantRows}（逐字相同 ${d.exactDuplicates} / 仅冗余 ${d.redundantRows}）· 同词多义合并 ${d.mergedGroups} 组 / ${d.mergedRows} 行</p>
+  <p>空白 ${d.blankRows} 行 · 无效 ${d.invalidRows} 行（缺英文 ${d.missingEnglish} / 缺中文 ${d.missingChinese}）· 已存在词 ${decision.overlap} 个（不同词书保持独立进度，不覆盖）</p>
+  ${d.notes.length ? `<p class="hint warn">${esc(d.notes.join('；'))}</p>` : ''}
+  ${decision.reason ? `<p class="hint ${decision.skip ? 'warn' : ''}">${esc(decision.reason)}</p>` : ''}
+  <div class="preview-list">${parsed.rows.slice(0, 8).map(r => `<div><b>${esc(r.en)}</b><span>${esc(r.zh)}${r.pos ? ` · ${esc(r.pos)}` : ''}</span></div>`).join('')}</div>
+  ${parsed.errors.length ? `<details><summary>查看格式问题（${parsed.errors.length}）</summary><pre>${esc(parsed.errors.slice(0, 100).join('\n'))}</pre></details>` : ''}
+  <p class="hint">同一个英文词会合并不同释义/词性；逐字相同只保留第一条，仅备注不同的冗余行不会新增词义。每本词书的进度分开记。</p>
+  ${!parsed.rows.length || parsed.needsMapping ? '<p class="hint warn">当前没有可导入的词：请选择正确的工作表、表头行和英文/中文列。</p>' : ''}
+</div>`;
+    };
+    const renderImport = () => {
+        const autoInfo = auto();
+        const sheetOptions = workbook ? workbook.sheets.map((s, i) => `<option value="${i}" ${i === sheetIndex ? 'selected' : ''}>${esc(s.name)}（${s.rowCount} 行）</option>`).join('') : '';
+        const headerOptions = (() => {
+            const rows = currentRows();
+            const head = (r: number) => rowCellsForImport(rows[r]).filter(Boolean).slice(0, 5).join(' | ');
+            const opts = rows.slice(0, 10).map((_, i) => `<option value="${i}" ${headerChoice === i ? 'selected' : ''}>第 ${i + 1} 行${head(i) ? `：${esc(head(i))}` : ''}</option>`).join('');
+            return `<option value="auto" ${headerChoice === 'auto' ? 'selected' : ''}>自动识别${autoInfo.headerRow === null ? '（未发现表头）' : `（第 ${autoInfo.headerRow + 1} 行）`}</option><option value="none" ${headerChoice === 'none' ? 'selected' : ''}>无表头</option>${opts}`;
+        })();
+        const currentName = $<HTMLInputElement>('#import-name')?.value;
+        const nameValue = currentName !== undefined && currentName !== null ? currentName : fileName.replace(/\.[^.]+$/, '');
+        modal(`<h2>导入你的词书</h2><p>支持 TXT、CSV、XLSX、JSON。Excel 可以选工作表；表头识别不准时可以手动指定列。</p><label>词书名称<input id="import-name" placeholder="例如：高中核心词汇" maxlength="100" value="${esc(nameValue)}"></label><label class="file-box">选择词书文件<input id="import-file" type="file" accept=".txt,.csv,.tsv,.xlsx,.xls,.json"></label><details><summary>也可以直接粘贴词表</summary><textarea id="paste-words" aria-label="粘贴词表" rows="6" placeholder="abandon 放弃&#10;adequate 充足的"></textarea><button id="parse-paste" class="secondary">预览粘贴内容</button></details>${workbook ? `<section class="import-config"><div class="form-grid"><label>工作表<select id="import-sheet">${sheetOptions}</select></label><label>表头行<select id="import-header">${headerOptions}</select></label></div><div class="form-grid">${columnSelect('en', '英文列')}${columnSelect('zh', '中文释义列')}${columnSelect('pos', '词性列')}</div><details><summary>更多列（可选）</summary><div class="form-grid">${['phonetic', 'example', 'collocation', 'difficulty', 'tags'].map(f => columnSelect(f as ImportField, fields.find(x => x.key === f)!.label)).join('')}</div></details></section>` : ''}<div id="import-preview">${diagnosticsHTML()}</div><div class="actions"><button id="import-confirm" class="primary">确认导入</button></div>`);
+        const confirmButton = document.querySelector<HTMLButtonElement>('#import-confirm');
+        if (confirmButton)
+            confirmButton.disabled = !parsed?.rows.length || !!parsed.needsMapping;
+        bind();
+    };
+    const bind = () => {
+        on('#import-name', 'input', () => { const box = $('#import-preview'); if (box) box.innerHTML = diagnosticsHTML(); });
+        on('#import-file', 'change', async () => {
+            const f = $<HTMLInputElement>('#import-file').files?.[0];
+            if (!f)
+                return;
+            fileName = f.name;
+            if (!$<HTMLInputElement>('#import-name').value)
+                $<HTMLInputElement>('#import-name').value = f.name.replace(/\.[^.]+$/, '');
+            workbook = null; parsed = null; columns = {}; headerChoice = 'auto'; sheetIndex = 0; parseError = '';
+            $('#import-preview').textContent = '正在读取词书…';
+            try {
+                workbook = await readImportFile(f);
+                sheetIndex = 0;
+                recompute();
+                renderImport();
+            }
+            catch (e) {
+                parseError = e instanceof Error ? e.message : String(e);
+                parsed = null;
+                renderImport();
+            }
+        });
+        on('#parse-paste', 'click', () => {
+            const text = $<HTMLTextAreaElement>('#paste-words').value;
+            try {
+                const sheet = textWorkbook(text, 'txt')[0];
+                workbook = { sheets: [sheet] };
+                sheetIndex = 0; headerChoice = 'auto'; columns = {};
+                recompute();
+                renderImport();
+            }
+            catch (e) {
+                parseError = e instanceof Error ? e.message : String(e);
+                renderImport();
+            }
+        });
+        on('#import-sheet', 'change', e => { sheetIndex = Number((e.target as HTMLSelectElement).value) || 0; columns = {}; headerChoice = 'auto'; recompute(); renderImport(); });
+        on('#import-header', 'change', e => {
+            const value = (e.target as HTMLSelectElement).value;
+            headerChoice = value === 'auto' ? 'auto' : value === 'none' ? 'none' : Number(value);
+            columns = {};
+            recompute();
+            renderImport();
+        });
+        document.querySelectorAll<HTMLSelectElement>('[data-import-col]').forEach(sel => sel.onchange = () => {
+            const field = sel.dataset.importCol as ImportField;
+            const value = Number(sel.value);
+            // 手动改动时从当前自动映射出发，未改的列（音标/例句等）保持自动结果。
+            const base = Object.keys(columns).length ? { ...columns } : { ...auto().columns };
+            if (value < 0)
+                delete base[field];
+            else
+                base[field] = value;
+            columns = base;
+            recompute();
+            renderImport();
+        });
+        on('#import-confirm', 'click', async () => {
+            if (!parsed?.rows.length)
+                return;
+            const name = $<HTMLInputElement>('#import-name').value.trim() || '我的词书';
+            const decision = bookImportDecision({ name, rows: parsed.rows }, data.books, data.words);
+            if (decision.skip) {
+                toast(decision.reason);
+                return;
+            }
+            $<HTMLButtonElement>('#import-confirm').disabled = true;
+            const book = { id: uid(), name, created: Date.now() };
+            const words = parsed.rows.map((r, i) => makeWord(r, book.id, i));
+            try {
+                await saveImportedBook(book, words);
+                data = await loadData();
+                reindex();
+                closeModal();
+                render();
+                toast(`已导入 ${words.length} 个单词（${decision.overlap ? `其中 ${decision.overlap} 个词在其他词书里也有，进度独立` : '新词书'}）`);
+                if (todayPlan)
+                    await regeneratePlan(todayPlan.availableMinutes, todayPlan.energyState);
+                navigator.storage?.persist?.().catch(() => false);
+            }
+            catch (e) {
+                $<HTMLButtonElement>('#import-confirm').disabled = false;
+                throw e;
+            }
+        });
+    };
+    renderImport();
+}
+function rowCellsForImport(row: unknown[] | undefined): string[] {
+    return (row ?? []).map(v => String(v ?? '').trim());
 }
 function deleteBookDialog() {
     const b = data.books.find(b => b.id === bookFilter)!;
@@ -1170,6 +1331,7 @@ let diagSnapshotId: string | null = null;
 let diagWeeklyId: string | null = null;
 let diagBusy = false;
 let outputMessage = '';
+const outputFeedbackPending = new Set<string>();
 let outputSaveTimer: ReturnType<typeof setTimeout> | undefined;
 let outputCandidates: ReturnType<typeof selectOutputTasks>['candidates'] = [];
 let outputHandoffSeed: {
@@ -1214,6 +1376,7 @@ function outputPageApp(): void {
                 compare: cmp,
                 transfer,
                 saving: false,
+                feedbackPending: outputFeedbackPending.has(attempt.id),
             });
             bindOutputSession(attempt);
             return;
@@ -1341,7 +1504,7 @@ function bindOutputSession(attempt: import('./types.ts').OutputAttempt): void {
         editor.oninput = () => {
             const c = document.querySelector('#out-count');
             if (c)
-                c.textContent = `${outputWords(editor.value)} words`;
+                c.textContent = `${outputWords(editor.value)} 词`;
             const st = document.querySelector('#out-save-state');
             if (st)
                 st.textContent = '保存中…';
@@ -1395,23 +1558,72 @@ function bindOutputSession(attempt: import('./types.ts').OutputAttempt): void {
         outputMessage = '已保存初稿。可以先自己检查，或请求语言反馈。';
         await unitRefresh();
     });
-    on('#out-feedback', 'click', async () => {
-        const fresh = data.outputAttempts.find(a => a.id === attempt.id);
-        if (!fresh)
-            return;
-        const r = await requestOutputFeedback(attempt.id, fresh.revision, {
-            data, cfg: aiConfig(),
-            materialText: outputMaterial(fresh),
-            grammarConceptIds: data.grammarConcepts.map(c => c.id),
-            targetWordIds: (fresh.targetWords ?? []).map(en => data.words.find(w => w.en.toLowerCase() === en.toLowerCase())?.id).filter((x): x is string => !!x),
-        });
-        if (!r.ok) {
-            toast(r.message);
+    const feedbackStatus = document.querySelector<HTMLElement>('#out-feedback-status');
+    const feedbackPanel = document.querySelector<HTMLElement>('#out-feedback-result');
+    document.querySelectorAll<HTMLButtonElement>('[data-out-anchor]').forEach(button => button.onclick = () => {
+        const [start, end] = (button.dataset.outAnchor ?? '').split(':').map(Number);
+        if (!editor || editor.value !== attempt.originalText || editor.value.slice(start, end) !== button.dataset.quote) {
+            if (feedbackStatus) feedbackStatus.textContent = '草稿已改动。请对照这条批注的初稿引文。';
             return;
         }
-        outputMessage = r.value.message;
-        await unitRefresh();
-        inkMotion.beat(document.querySelector<HTMLElement>('#out-feedback-result .section-title'), 'select');
+        editor.focus();
+        editor.setSelectionRange(start, end);
+        if (feedbackStatus) feedbackStatus.textContent = '已在草稿中选中这条批注对应的文字。';
+    });
+    on('#out-feedback', 'click', async event => {
+        const button = event.currentTarget as HTMLButtonElement;
+        if (button.disabled || outputFeedbackPending.has(attempt.id)) return;
+        const label = button.textContent;
+        outputFeedbackPending.add(attempt.id);
+        button.disabled = true;
+        button.textContent = '正在请求反馈…';
+        feedbackPanel?.setAttribute('aria-busy', 'true');
+        if (feedbackStatus) feedbackStatus.textContent = '正在生成反馈，草稿已保留。';
+        try {
+            if (outputSaveTimer) clearTimeout(outputSaveTimer);
+            if (editor && editor.value !== (attempt.draftText ?? attempt.originalText) && !await flush()) {
+                if (feedbackStatus) feedbackStatus.textContent = '草稿暂未保存。重新提交后再请求反馈。';
+                return;
+            }
+            const fresh = data.outputAttempts.find(a => a.id === attempt.id);
+            if (!fresh) return;
+            const r = await requestOutputFeedback(attempt.id, fresh.revision, {
+                data, cfg: aiConfig(),
+                materialText: outputMaterial(fresh),
+                grammarConceptIds: data.grammarConcepts.map(c => c.id),
+                targetWordIds: (fresh.targetWords ?? []).map(en => data.words.find(w => w.en.toLowerCase() === en.toLowerCase())?.id).filter((x): x is string => !!x),
+            });
+            if (!r.ok) {
+                if (feedbackStatus) feedbackStatus.textContent = r.message;
+                return;
+            }
+            outputFeedbackPending.delete(attempt.id);
+            if (page !== 'output' || outputAttemptId !== attempt.id) return;
+            if (editor?.isConnected && editor.value !== (fresh.draftText ?? fresh.originalText)) {
+                if (outputSaveTimer) clearTimeout(outputSaveTimer);
+                if (!await flush()) {
+                    if (feedbackStatus) feedbackStatus.textContent = '反馈已保存，但当前草稿还未保存。请先提交草稿。';
+                    return;
+                }
+            }
+            outputMessage = '';
+            await unitRefresh();
+            const status = document.querySelector<HTMLElement>('#out-feedback-status');
+            if (status) status.textContent = r.value.aiUsed ? '反馈已更新。' : '已更新本地检查。';
+            inkMotion.beat(document.querySelector<HTMLElement>('#out-feedback-result h2'), 'select');
+        } catch {
+            if (feedbackStatus) feedbackStatus.textContent = '未能更新反馈。保留草稿后可重试。';
+        } finally {
+            outputFeedbackPending.delete(attempt.id);
+            const currentButton = document.querySelector<HTMLButtonElement>('#out-feedback');
+            if (page === 'output' && outputAttemptId === attempt.id && currentButton?.textContent === '正在请求反馈…') {
+                currentButton.disabled = false;
+                currentButton.textContent = label;
+                document.querySelector('#out-feedback-result')?.setAttribute('aria-busy', 'false');
+                const status = document.querySelector<HTMLElement>('#out-feedback-status');
+                if (status && status !== feedbackStatus) status.textContent = feedbackStatus?.textContent ?? '';
+            }
+        }
     });
     on('#out-revise', 'click', async () => {
         const fresh = data.outputAttempts.find(a => a.id === attempt.id);
@@ -1720,6 +1932,10 @@ function bindInputSession(session: NonNullable<ReturnType<typeof inputSessionByI
     const refresh = () => void unitRefresh();
     const rev = () => inputSessionById(session.id)?.revision ?? session.revision;
     const caption = (id: string) => (document.querySelector<HTMLSelectElement>(id)?.value ?? 'none') as CaptionMode;
+    const comprehensionRating = (id: string): number | null => {
+        const field = document.querySelector<HTMLInputElement>(id);
+        return field && (field.value !== '' || field.validity.badInput) ? field.valueAsNumber / 100 : null;
+    };
     on('[data-input-back]', 'click', () => { inputSessionId = null; inputModeDraft = null; render(); });
     on('[data-input-mark-open]', 'click', async () => {
         const lib = data.libraryItems.find(i => i.sourceId === session.sourceId);
@@ -1729,7 +1945,7 @@ function bindInputSession(session: NonNullable<ReturnType<typeof inputSessionByI
         await refresh();
     });
     on('[data-baseline-save]', 'click', async () => {
-        const comprehension = Number(document.querySelector<HTMLInputElement>('#baseline-comprehension')?.value ?? 0) / 100;
+        const comprehension = comprehensionRating('#baseline-comprehension');
         const watched = Number(document.querySelector<HTMLInputElement>('#baseline-minutes')?.value ?? 0);
         const blocker = document.querySelector<HTMLInputElement>('#baseline-blocker')?.value ?? '';
         const result = await inputActions.baselineAction(session.id, rev(), { captionMode: caption('#baseline-caption'), comprehension, blocker, watchedMinutes: watched });
@@ -1768,7 +1984,7 @@ function bindInputSession(session: NonNullable<ReturnType<typeof inputSessionByI
         const payload = {
             mode,
             captionMode: caption('#refl-caption'),
-            comprehension: Number(document.querySelector<HTMLInputElement>('#refl-comprehension')?.value ?? 0) / 100,
+            comprehension: comprehensionRating('#refl-comprehension'),
             notes: document.querySelector<HTMLInputElement>('#refl-notes')?.value ?? '',
             difficultyReasons: [...document.querySelectorAll<HTMLInputElement>('[data-reason]:checked')].map(i => i.dataset.reason!),
             reportedWatchedMinutes: watchedRaw ? Number(watchedRaw) : null,
@@ -2087,7 +2303,7 @@ function statistics() { const s = summary(data); $('#main').innerHTML = title('�
 function drawTrend(days: number) { const rows = trend(data, days), max = Math.max(1, ...rows.map(r => r.attempts)); $('#trend').innerHTML = `<div class="chart" aria-label="每日作答次数">${rows.map(r => `<div class="bar-col"><span>${r.attempts || ''}</span><div class="bar${r.attempts ? '' : ' is-zero'}" style="height:${r.attempts ? Math.max(6, r.attempts / max * 120) : 0}px" title="${r.date}：${r.attempts}次"></div><small>${r.date.slice(5)}</small></div>`).join('')}</div><div class="table-scroll"><table><thead><tr><th>日期</th><th>作答</th><th>正确率</th><th>平均用时</th><th>变熟练的次数</th><th>该复习时答错</th></tr></thead><tbody>${rows.filter(r => r.attempts).map(r => `<tr><td>${r.date}</td><td>${r.attempts}</td><td>${pct(r.accuracy)}</td><td>${seconds(r.meanMs)}</td><td>${r.gained}</td><td>${r.forgotten}</td></tr>`).join('') || '<tr><td colspan="6">这段时间还没有记录</td></tr>'}</tbody></table></div>`; }
 function aiPage() {
     const configured = aiReady().ok;
-    $('#main').innerHTML = title('可选', '让 AI 看看你的记录', 'AI 分析可以不用；不联网也能正常学习和复习。') + `<section class="panel ai-intro"><div class="eyebrow">可选 · 外部服务</div><h2>给 AI 的学习记录</h2><p>将发送最近 30 天的汇总和趋势、最多 20 个薄弱词及常混的词。拼写、阅读和写作只发送次数和错误类型。</p><p class="hint">报告只是建议，不会自动改你的设置。调用你自己的 API，费用由服务商按规则收取。</p><div class="actions"><button id="analyze" class="primary" ${analysisBusy ? 'disabled' : ''}>${analysisBusy ? '正在分析…' : '生成分析报告'}</button><button id="payload" class="secondary">查看将发送的数据</button><button id="ai-config" class="text-button">${configured ? '修改 API 配置' : '先配置 API'}</button></div></section><div id="reports">${[...data.analyses].sort((a, b) => b.at - a.at).map(a => `<section class="panel report"><div class="section-title"><h2>${date(a.at)}</h2><span>${esc(a.model)} · ${a.sampleSize} 次作答</span></div><div class="report-text">${esc(a.text)}</div></section>`).join('') || '<div class="empty-note">还没有报告。先练一轮，再让 AI 看。</div>'}</div>`;
+    $('#main').innerHTML = title('AI 建议', '让 AI 看看你的记录', 'AI 分析可以不用；不联网也能正常学习和复习。') + `<section class="panel ai-intro"><div class="eyebrow">可选 · 外部服务</div><h2>给 AI 的学习记录</h2><p>将发送最近 30 天的汇总和趋势、最多 20 个薄弱词及常混的词。拼写、阅读和写作只发送次数和错误类型。</p><p class="hint">报告只是建议，不会自动改你的设置。调用你自己的 API，费用由服务商按规则收取。</p><div class="actions"><button id="analyze" class="primary" ${analysisBusy ? 'disabled' : ''}>${analysisBusy ? '正在分析…' : '生成分析报告'}</button><button id="payload" class="secondary">查看将发送的数据</button><button id="ai-config" class="text-button">${configured ? '修改 API 配置' : '先配置 API'}</button></div></section><div id="reports">${[...data.analyses].sort((a, b) => b.at - a.at).map(a => `<section class="panel report"><div class="section-title"><h2>${date(a.at)}</h2><span>${esc(a.model)} · ${a.sampleSize} 次作答</span></div><div class="report-text">${esc(a.text)}</div></section>`).join('') || '<div class="empty-note">还没有报告。先练一轮，再让 AI 看。</div>'}</div>`;
     on('#ai-config', 'click', () => setPage('settings'));
     on('#payload', 'click', () => {
         modal(`<h2>将发送的数据</h2><p>这是本次分析会用到的内容。关闭预览即可返回。</p><pre>${esc(JSON.stringify(analysisPayload(data), null, 2))}</pre>`);
@@ -2128,8 +2344,8 @@ function aiUsageHTML(): string {
     const month = usageTotals(data.aiGenerations, +new Date(now.getFullYear(), now.getMonth(), 1));
     const budget = budgetState(data.aiGenerations, aiConfig().dailyTokenBudget, +now);
     const left = Math.max(0, (budget.limitTokens ?? 0) - budget.usedTokens);
-    return `<p class="hint">今日请求 ${day.requests} 次 · 服务商回报输入 ${day.input}、输出 ${day.output} token，包含缓存命中 ${day.cached}、思考 ${day.reasoning}。未确认用量 ${day.estimated} 次。今日本机预算剩余 ${left} token。${budget.limitTokens && left <= budget.limitTokens * 0.2 ? ' 今日预算所剩不多。' : ''}</p>
-        <p class="hint">DeepSeek 估算费用（按高峰单价）：今日 US$${day.peakUsd.toFixed(6)}，本月 US$${month.peakUsd.toFixed(6)}。本月已有 ${month.estimated + month.unpriced} 次缺少可计价数据。<a href="https://api-docs.deepseek.com/quick_start/pricing/" target="_blank" rel="noopener noreferrer">官方计价</a>（2026-11-17 核对）。</p>`;
+    return `<div class="ai-usage"><h3>当前用量</h3><p class="hint">今日请求 ${day.requests} 次 · 服务商回报输入 ${day.input}、输出 ${day.output} token，包含缓存命中 ${day.cached}、思考 ${day.reasoning}。未确认用量 ${day.estimated} 次。今日本机预算剩余 ${left} token。${budget.limitTokens && left <= budget.limitTokens * 0.2 ? ' 今日预算所剩不多。' : ''}</p>
+        <p class="hint">DeepSeek 估算费用（按高峰单价）：今日 US$${day.peakUsd.toFixed(6)}，本月 US$${month.peakUsd.toFixed(6)}。本月已有 ${month.estimated + month.unpriced} 次缺少可计价数据。<a href="https://api-docs.deepseek.com/quick_start/pricing/" target="_blank" rel="noopener noreferrer">官方计价</a>（2026-11-17 核对）。</p></div>`;
 }
 function settingsPage() {
     const s = data.settings;
@@ -2137,7 +2353,7 @@ function settingsPage() {
     $('#main').innerHTML = title('设置', '按你的节奏来', '答题快慢、题目难度和备份，都在这里改。') + `<form id="settings-form"><div class="two-col"><section class="panel"><h2>测试与节奏</h2><div class="form-grid"><label>多快算快答（秒）<input name="fast" type="number" min="0.1" step="0.1" value="${s.fast / 1000}" required></label><label>多快算正常（秒）<input name="normal" type="number" min="0.2" step="0.1" value="${s.normal / 1000}" required></label><label>多久算没答（秒）<input name="timeout" type="number" min="0.3" max="120" step="0.1" value="${s.timeout / 1000}" required></label><label>英文题占比（%）<input name="ratio" type="number" min="0" max="100" value="${s.ratio}" required></label><label>难度<select name="difficulty">${[['easy', '简单（4 个选项）'], ['normal', '普通（4 个选项）'], ['hard', '困难（6 个选项）']].map(([v, t]) => `<option value="${v}" ${s.difficulty === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label><label>答错反馈<select name="feedback">${[[0, '立即下一题'], [500, '停留 0.5 秒'], [1000, '停留 1 秒'], [-1, '手动继续']].map(([v, t]) => `<option value="${v}" ${s.feedback === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label><label>复习怎么排<select name="schedulingAuthority"><option value="fsrs" ${s.schedulingAuthority === 'fsrs' ? 'selected' : ''}>默认（FSRS）</option><option value="legacy" ${s.schedulingAuthority === 'legacy' ? 'selected' : ''}>旧算法（回滚用）</option></select></label><label>希望记住的比例<input name="requestRetention" type="number" min="0.5" max="0.99" step="0.01" value="${s.requestRetention}" required></label></div> ${newWordGoalFields('settings-new', s.newWordGoal)}<p class="hint">默认目标用于新的一天；已有计划可在首页单独调整。0 词时照常复习。</p><p class="hint">答对立即下一题。正常上限至超时之间为模糊。切换标签页会自动暂停计时。</p></section><section class="panel"><h2>AI 服务（可选）</h2><p class="hint">不填也能正常学，只是用不了 AI 生成和批改。</p><label>服务地址<input name="endpoint" type="url" placeholder="https://你的服务地址/v1" value="${esc(s.endpoint)}" autocomplete="off"></label><label>模型名称<input name="model" value="${esc(s.model)}" placeholder="填写供应商提供的模型名称"></label><label>API 密钥<input name="key" type="password" value="${esc(s.key)}" autocomplete="off" placeholder="仅用于你配置的地址"></label><label class="check"><input name="rememberKey" type="checkbox" ${s.rememberKey ? 'checked' : ''}> 在这台设备保存密钥</label>
 <label>返回格式<select name="structuredMode">${[['auto', '自动（先要结构化的，不支持就用普通文本）'], ['json_object', '只接受 JSON（JSON Mode）'], ['json_schema', '只接受严格 JSON 结构（JSON Schema）'], ['text', '只当纯文本处理']].map(([v, t]) => `<option value="${v}" ${(s.ai?.structuredMode ?? 'auto') === v ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
 <div class="form-grid"><label>最多等多久（秒）<input name="aiTimeout" type="number" min="3" max="180" value="${Math.round((s.ai?.timeoutMs ?? 45000) / 1000)}"></label><label>失败后重试次数<input name="aiRetries" type="number" min="0" max="3" value="${s.ai?.maxRetries ?? 2}"></label><label>单次输出上限（token）<input name="aiMaxTokens" type="number" min="64" max="8000" value="${s.ai?.maxOutputTokens ?? 1200}"></label><label>每天用量上限（token）<input name="aiBudget" type="number" min="0" placeholder="默认 20000" value="${s.ai?.dailyTokenBudget ?? 20000}"></label></div>
-<p class="hint">不勾“在这台设备保存密钥”，关掉页面就清了。勾了以后密钥会明文存在这台电脑的浏览器里，导出的完整备份不会带上它。浏览器直连要求服务商支持 CORS。本机上限根据调用前预留量判断。失败、超时或未返回用量的请求会保留预留量，实际扣费以服务商账单为准。</p>${aiUsageHTML()}</section></div><button class="primary" type="submit">保存设置</button></form><section class="panel"><h2>墨场动效</h2><label for="ink-preference">动态强度</label><select id="ink-preference"><option value="expressive" ${inkMotion.preference === 'expressive' ? 'selected' : ''}>Expressive · 完整动效</option><option value="focus" ${inkMotion.preference === 'focus' ? 'selected' : ''}>Focus · 专注反馈</option></select><p class="hint">此设备自动保存选择。系统减少动态优先。</p></section>${originPanelHTML(origin)}${backupPanel()}<section class="panel backup-panel"><h2>备份与换地址</h2><p>导出完整 JSON 后可换电脑恢复。请定期备份，浏览器清理和无痕模式可能移除本地数据。</p><div class="actions"><button id="backup" class="primary">导出全部学习数据</button><label class="button secondary">导入备份<input id="restore" type="file" accept=".json" hidden></label><button id="persist" class="secondary">申请持久存储</button><button id="check-integrity" class="secondary">检查数据完整性</button><button id="clear" class="danger-text">清空本地数据</button></div><p id="storage-info" class="hint">学习数据按浏览器和站点地址保存：一直用同一个地址打开，才能看到同一份数据。</p></section>`;
+<p class="hint">不勾“在这台设备保存密钥”，关掉页面就清了。勾了以后密钥会明文存在这台电脑的浏览器里，导出的完整备份不会带上它。浏览器直连要求服务商支持 CORS。本机上限根据调用前预留量判断。失败、超时或未返回用量的请求会保留预留量，实际扣费以服务商账单为准。</p>${aiUsageHTML()}</section></div><button class="primary" type="submit">保存设置</button></form><section class="panel"><h2>墨场动效</h2><label for="ink-preference">动态强度</label><select id="ink-preference"><option value="expressive" ${inkMotion.preference === 'expressive' ? 'selected' : ''}>Expressive · 完整动效</option><option value="focus" ${inkMotion.preference === 'focus' ? 'selected' : ''}>Focus · 专注反馈</option></select><p class="hint">此设备自动保存选择。系统减少动态优先。</p></section>${originPanelHTML(origin)}${backupPanel()}<section class="panel backup-panel"><h2>备份与换地址</h2><p>导出完整 JSON 后可换电脑恢复。请定期备份，浏览器清理和无痕模式可能移除本地数据。</p><div class="actions"><button id="backup" class="primary">导出全部学习数据</button><label class="button secondary file-action">导入备份<input id="restore" type="file" accept=".json"></label><button id="persist" class="secondary">申请持久存储</button><button id="check-integrity" class="secondary">检查数据完整性</button><button id="clear" class="danger-text">清空本地数据</button></div><p id="storage-info" class="hint">学习数据按浏览器和站点地址保存：一直用同一个地址打开，才能看到同一份数据。</p></section>`;
     $('#settings-form').insertAdjacentHTML('afterend', pronunciationPanel(s.pronunciationLocale ?? 'en-US'));
     refreshPronunciationUI();
     on('#pronunciation-locale', 'change', async e => {
@@ -2228,13 +2444,21 @@ function settingsPage() {
 function exportBackup() { download(new Blob([backup(data)], { type: 'application/json' }), `词间完整备份-${dayKey(Date.now())}.json`); toast('备份已导出（不含密钥）'); }
 // ———————————————— Phase 3：Today / Daily Planner UI（消费层，不放算法） ————————————————
 function todaySection(): string { return todayPlan ? planOverview(todayPlan) : planSetup(); }
+function planMaterialSentences(now: number): SentenceRecord[] {
+    const saved = new Set(sentenceRecords.map(sentence => sentence.id));
+    return materialSentenceRecords({ now, passages: data.passages, transcripts: data.transcripts, inputSources: data.inputSources })
+        .filter(sentence => !saved.has(sentence.id));
+}
 function planInput(minutes: number, energy: EnergyState, newWordGoal = data.settings.newWordGoal): PlannerInput {
+    const now = Date.now();
+    const materialSentences = planMaterialSentences(now);
     return {
-        now: Date.now(), availableMinutes: minutes, energy, newWordGoal: newWordGoal ?? null, words: data.words, records: data.records, plans: data.dailyPlans,
+        now, availableMinutes: minutes, energy, newWordGoal: newWordGoal ?? null, words: data.words, records: data.records, plans: data.dailyPlans,
         miniUnit: data.miniUnits.find(u => u.status === 'active') ?? null, lastActivityAt: latestLearningAt(data.records),
         schedulingAuthority: data.settings.schedulingAuthority,
-        sentenceInput: sentenceRecords.length ? {
+        sentenceInput: sentenceRecords.length || materialSentences.length ? {
             sentences: sentenceRecords,
+            materialSentences,
             words: data.words,
             concepts: data.grammarConcepts,
             grammarAttempts: data.grammarAttempts,
@@ -2242,10 +2466,30 @@ function planInput(minutes: number, energy: EnergyState, newWordGoal = data.sett
             miniUnit: data.miniUnits.find(u => u.status === 'active') ?? null,
         } : null,
         readingInput: data.passages.length ? { passages: data.passages, sessions: data.readingSessions } : null,
-        inputInput: data.inputSources.length ? { sources: data.inputSources, sessions: data.inputSessions } : null,
+        inputInput: data.inputSources.length ? { sources: data.inputSources, sessions: data.inputSessions, transcripts: data.transcripts } : null,
         outputTask: selectOutputTasks({ data, now: Date.now(), availableMinutes: minutes, energy }).task,
         examTask: planExamTask({ enabled: data.settings.exam?.planEnabled ?? false, items: data.examItems, sessions: data.examSessions, availableMinutes: minutes, now: Date.now() }),
         diagnosticFocus: latestSnapshot(data.skillSnapshots)?.diagnostics?.bottleneck ?? null,
+    };
+}
+function focusRefreshInput(now: number, plan: DailyPlan | null = todayPlan) {
+    const pendingOutput = plan?.initialPlan.find(t => t.module === 'output' && (t.status === 'pending' || t.status === 'delayed'));
+    return {
+        now,
+        words: data.words,
+        records: data.records.slice().sort((a, b) => a.at - b.at),
+        miniUnit: data.miniUnits.find(u => u.status === 'active') ?? null,
+        grammarAttempts: data.grammarAttempts,
+        sentences: sentenceRecords,
+        materialSentences: planMaterialSentences(now),
+        concepts: data.grammarConcepts,
+        sentenceAttempts: data.sentenceAttempts,
+        energy: plan?.energyState ?? planEnergy,
+        passages: data.passages,
+        inputSources: data.inputSources,
+        inputSessions: data.inputSessions,
+        transcripts: data.transcripts,
+        outputTaskId: pendingOutput?.refs?.[0] ?? null,
     };
 }
 function energyLabel(e: EnergyState) { return e === 'low' ? '状态差' : e === 'good' ? '状态好' : '正常'; }
@@ -2330,8 +2574,7 @@ function planOverview(plan: DailyPlan): string {
         ? `<p class="hint">昨天学的，今天还记得 ${recall.evaluation?.retention == null ? '还看不出来' : pct(recall.evaluation.retention)}（${recall.evaluation?.confidence === 'ok' ? '样本够' : '样本少'}）${manual ? ' · 手动目标保持原值' : ' · 今天剩下的任务按这个数调整'}</p>`
         : recall?.status === 'pending' ? (manual ? '<p class="hint">还没做昨天学的词；完成后保留手动目标。</p>' : '<p class="hint">还没做昨天学的词；做完会按结果调整今天的新词量。</p>') : recall?.status === 'recovery' ? '<p class="hint">隔了几天没来，先做一次轻松的找回练习。</p>' : '';
     return `<section class="panel plan-panel" id="plan-panel">
-  <div class="section-title"><h2>今天的顺序</h2><span class="subtle">剩余 ${progress.remainingMinutes} / ${plan.availableMinutes} 分钟 · 完成 ${progress.done}/${progress.total}${progress.skipped ? ` · 跳过 ${progress.skipped}` : ''}</span></div>
-  <div class="plan-progress" role="progressbar" aria-valuenow="${Math.round(progress.ratio * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="今日计划进度"><i style="width:${Math.round(progress.ratio * 100)}%"></i></div>
+  <div class="section-title"><h2>今天的顺序</h2><span class="subtle">完成 ${progress.done}/${progress.total}${progress.skipped ? ` · 跳过 ${progress.skipped}` : ''}</span></div>
   <p class="hint">可用 ${plan.availableMinutes} 分钟 · 状态 ${energyLabel(plan.energyState)} · ${esc(humanReasons(budgetReasons) || '先安排该复习的，再按忘得多不多排')}</p>
   <p id="plan-new-summary"><b>${manual ? '自定义' : '智能推荐'} · 新词目标 ${target} 词</b> · 实际安排 ${planned.size} 词 · 今日已完成 ${completed.size} 词 · 到期复习安排 ${due} 词</p>
   <p class="hint">${limit} ${manual ? '新词目标由你设定。' : '推荐量按时间、状态、保持率和复习负担估算。'} 首次作答当天答对才计完成，预览和重复答对不重复计数。</p>
@@ -2341,7 +2584,56 @@ function planOverview(plan: DailyPlan): string {
   <div class="actions"><button id="plan-regenerate" class="secondary">重排没做完的</button><button id="plan-adjust" class="text-button">改时间、状态或新词目标</button></div>
   <p class="hint">做完的不会重排。延后只影响今天，不会堆到明天。</p>
   <p class="hint">${esc(unavailableTasksText())}。</p>
+</section>${planFocusHTML(plan)}${planGapsHTML(plan)}`;
+}
+function planFocusHTML(plan: DailyPlan): string {
+    const focus = plan.focus;
+    if (!focus)
+        return '';
+    const words = focus.words.slice(0, 8).map(w => `<span class="chip" title="${esc(w.sources.join(' · '))}">${esc(w.en)}${w.evidence === 'inferred' ? '（推断）' : ''}${w.reps ? ` · ${w.reps} 次` : ''}</span>`).join('');
+    const grammar = focus.grammar.slice(0, 4).map(g => `<span class="chip">${esc(g.name)}${g.attempts ? ` · ${g.attempts} 次练习` : g.basis === 'inferred' ? '（推断）' : ''}</span>`).join('');
+    const materials = focus.materials.map(m => `<li>${m.kind === 'sentence' ? '句子' : m.kind === 'reading' ? '阅读' : '输入'}：${esc(m.note)}</li>`).join('');
+    return `<section class="panel plan-focus" id="plan-focus"><div class="section-title"><h2>今天的教学重点</h2><span class="subtle">${esc(focus.miniUnitTheme || '来自今天真实任务')}</span></div>
+  <p><b>词</b>：${words || '<span class="muted">今天没有实际选中的词</span>'}</p>
+  <p><b>语法</b>：${grammar || '<span class="muted">今天没有可核对的语法目标</span>'}</p>
+  <p class="hint">“推断”表示目前只有选词/语法规则依据，还没有真实作答；今天练完才会有真实证据。AI 目标：${esc(focus.aiTarget.words.join('、') || '—')}${focus.aiTarget.wordsIsDefault ? '（默认）' : ''} · ${esc(focus.aiTarget.grammar.join('、') || '—')}${focus.aiTarget.grammarIsDefault ? '（默认）' : ''}</p>
+  ${materials ? `<details><summary>材料与目标的真实关联（${focus.materials.filter(m => m.matchedBy !== 'none').length}/${focus.materials.length} 命中）</summary><ul class="plain-list">${materials}</ul><p class="hint">没有命中的材料不会被说成覆盖了目标词；它仍然按真实阅读/输入计入证据。</p></details>` : ''}
 </section>`;
+}
+function planGapsHTML(plan: DailyPlan): string {
+    const active = plan.initialPlan.filter(t => t.status !== 'skipped' && t.status !== 'replaced');
+    const modules = new Set(active.map(t => t.module));
+    const reasons = ((plan.budget as { reasons?: string[] } | null)?.reasons ?? []);
+    const gaps: Array<{ label: string; why: string; action: string; actionLabel: string }> = [];
+    if (!modules.has('sentence')) {
+        const constrained = reasons.some(r => r === 'constrained-drop-sentence' || r === 'sentence-deferred-budget');
+        gaps.push(sentenceRecords.length
+            ? { label: '句子', why: constrained ? '时间预算装不下句子任务。' : '当前句源没有符合难度/生词约束的句子。', action: 'sentence', actionLabel: '去句库看看' }
+            : { label: '句子', why: '还没有真实句子或 AI 定向句。', action: 'sentence', actionLabel: '添加真实句子 / AI 定向句' });
+    }
+    else if (plan.focus?.words.length && !plan.focus.materials.some(m => m.kind === 'sentence' && m.targetWordIds.length)) {
+        gaps.push({ label: '定向拆句', why: '已安排基础拆句，当前句库缺少适合这次目标词和难度的句子。', action: 'sentence', actionLabel: '添加原句或生成定向句' });
+    }
+    if (!modules.has('reading')) {
+        const constrained = reasons.some(r => r === 'constrained-drop-reading' || r === 'reading-deferred-budget');
+        gaps.push(!data.passages.length
+            ? { label: '阅读', why: '还没有文章。', action: 'reading', actionLabel: '导入文章 / AI 强化阅读（需配置）' }
+            : { label: '阅读', why: constrained ? '时间预算装不下阅读；可以加时间或改天再读。' : '当前没有可排的阅读任务。', action: 'adjust', actionLabel: '调整时间' });
+    }
+    if (!modules.has('input')) {
+        const constrained = reasons.some(r => r === 'constrained-drop-input' || r === 'input-deferred-budget');
+        gaps.push(!data.inputSources.length
+            ? { label: '真实输入', why: '还没有你真正想看的材料。', action: 'input', actionLabel: '添加链接 / 从材料库选' }
+            : { label: '真实输入', why: constrained ? '时间预算装不下输入；可以加时间。' : '当前没有可排的输入任务。', action: 'adjust', actionLabel: '调整时间' });
+    }
+    else if (active.some(t => t.module === 'input' && t.reason?.includes('listening-gap-no-playable-media'))) {
+        gaps.push({ label: '听力', why: '这次真实输入没有安排音频或视频。', action: 'input', actionLabel: '添加音频或视频链接' });
+    }
+    if (!modules.has('output'))
+        gaps.push({ label: '表达', why: '时间预算装不下表达任务。', action: 'adjust', actionLabel: '调整时间' });
+    if (!gaps.length)
+        return '';
+    return `<section class="panel plan-gaps" id="plan-gaps"><div class="section-title"><h2>今天的缺口</h2><span class="subtle">不假装已完成</span></div><ul class="plain-list">${gaps.map(g => `<li><b>${esc(g.label)}</b>：${esc(g.why)} <button class="text-button" data-gap-action="${esc(g.action)}">${esc(g.actionLabel)}</button></li>`).join('')}</ul><div class="actions"><button class="secondary" data-gap-action="refresh">材料已备好？重排没做完的部分</button></div></section>`;
 }
 function taskCard(t: PlanItem, nextId: string | undefined, index: number): string {
     const statusText: Record<string, string> = { done: '已完成', started: '进行中', skipped: '已跳过', delayed: '已延后', replaced: '已替换' };
@@ -2376,6 +2668,17 @@ function bindPlan() {
     on('#plan-regenerate', 'click', () => void regeneratePlan(todayPlan?.availableMinutes ?? planBudget, todayPlan?.energyState ?? planEnergy));
     on('#start-today', 'click', () => void startTodayTraining());
     on('#plan-adjust', 'click', planAdjustDialog);
+    document.querySelectorAll<HTMLElement>('[data-gap-action]').forEach(b => b.onclick = () => {
+        const action = b.dataset.gapAction;
+        if (action === 'adjust')
+            planAdjustDialog();
+        else if (action === 'refresh')
+            void regeneratePlan(todayPlan?.availableMinutes ?? planBudget, todayPlan?.energyState ?? planEnergy);
+        else if (action === 'import-book')
+            importDialog();
+        else if (action === 'sentence' || action === 'reading' || action === 'input' || action === 'output')
+            setPage(action);
+    });
     document.querySelectorAll<HTMLElement>('[data-task-start]').forEach(b => b.onclick = () => {
         void startPlanTask(b.dataset.taskStart!);
     });
@@ -2483,7 +2786,8 @@ async function startPlanTaskOnce(taskId: string, fromFlow = false): Promise<void
         toast('这项任务的类型不认识，不能当作词汇练习执行；请重新生成今天的计划');
         return;
     }
-    const unavailable = taskUnavailableReason(task, data);
+    const materialSentences = module === 'sentence' ? planMaterialSentences(Date.now()).filter(s => task.refs?.includes(s.id)) : [];
+    const unavailable = taskUnavailableReason(task, materialSentences.length ? { ...data, sentences: [...data.sentences, ...materialSentences] } : data);
     if (unavailable) {
         toast(unavailable);
         return;
@@ -2542,18 +2846,24 @@ async function startPlanTaskOnce(taskId: string, fromFlow = false): Promise<void
         }
         if (!(await markStarted()))
             return;
-        readingTask = { planTaskId: taskId, startedAt: Date.now() };
-        openReadingMaterial(passage, task.targetSessionId ?? null);
+        readingTask = { planTaskId: taskId, startedAt: task.startedAt ?? Date.now() };
+        const ownSession = data.readingSessions.find(s => s.dailyPlanTaskId === taskId && s.passageId === passageId && isResumable(s));
+        openReadingMaterial(passage, ownSession?.id ?? task.targetSessionId ?? null);
         return;
     }
     if (module === 'sentence') {
-        const ids = (task.refs ?? []).filter(id => sentenceRecords.some(s => s.id === id));
+        const ids = (task.refs ?? []).filter(id => sentenceRecords.some(s => s.id === id) || materialSentences.some(s => s.id === id));
         if (!ids.length) {
             toast('这个句任务没有可用的真实句子（句库可能已变更）');
             return;
         }
         if (!(await markStarted()))
             return;
+        if (materialSentences.length) {
+            await saveSentences(materialSentences);
+            sentenceRecords = [...materialSentences, ...sentenceRecords];
+            data.sentences = sentenceRecords;
+        }
         startLab(ids, taskId, task.kind ?? 'sentence-basic-structure');
         return;
     }
@@ -2605,10 +2915,29 @@ async function startPlanTaskOnce(taskId: string, fromFlow = false): Promise<void
     }
     if (module === 'output') {
         const wantedId = (task.refs ?? [])[0] ?? '';
-        const sel = selectOutputTasks({ data, now: Date.now(), availableMinutes: task.minutes, energy: planEnergy });
-        const candidate = sel.candidates.find(c => c.id === wantedId) ?? (sel.task?.id === wantedId ? sel.task : null);
+        // 优先复用交接时保存的精确任务契约；待开始/恢复不再从今天已变化的候选重建。
+        const bound = task.outputSpecVersion === 1 && task.outputSpec?.id === wantedId ? task.outputSpec : null;
+        const handoff = (task.reason ?? []).find(r => r.startsWith('handoff-input-') || r.startsWith('handoff-reading-'));
+        const boundModule = handoff?.startsWith('handoff-input-') ? 'input' as const : handoff ? 'reading' as const : null;
+        const exact = !bound && boundModule && task.targetSessionId
+            ? outputTaskForSession({ data, module: boundModule, sessionId: task.targetSessionId, availableMinutes: task.minutes, energy: planEnergy, focusWords: (todayPlan?.focus?.words ?? []).map(w => ({ id: w.wordId, en: w.en })) })
+            : null;
+        const sel = bound || exact || boundModule ? null : selectOutputTasks({ data, now: Date.now(), availableMinutes: task.minutes, energy: planEnergy });
+        const candidate = bound ?? exact ?? sel?.candidates.find(c => c.id === wantedId) ?? (sel?.task?.id === wantedId ? sel.task : null);
         if (!candidate) {
             toast('这个表达任务在当前材料下已不可用；请重新生成今日计划');
+            return;
+        }
+        // 精确绑定：候选必须仍指向任务保存的同一真实会话。
+        if (task.targetSessionId && ['input', 'reading'].includes(candidate.sourceType) && candidate.sourceId !== task.targetSessionId) {
+            toast('表达任务的来源会话与计划绑定不一致；已保留原绑定，请从计划重新进入');
+            return;
+        }
+        const reference = candidate.sourceType === 'reading' ? data.readingSessions.find(s => s.id === candidate.sourceId) : null;
+        const sourceAvailable = candidate.sourceType === 'reading' ? !!reference && data.passages.some(p => p.id === reference.passageId)
+            : candidate.sourceType === 'input' ? data.inputSessions.some(s => s.id === candidate.sourceId && data.inputSources.some(source => source.id === s.sourceId)) : true;
+        if (!sourceAvailable) {
+            toast('这项表达任务的原材料已不可用，请从今天的计划换一项。');
             return;
         }
         if (!(await markStarted()))
@@ -2616,7 +2945,11 @@ async function startPlanTaskOnce(taskId: string, fromFlow = false): Promise<void
         outputPlanTaskId = taskId;
         enterPage('output');
         outputAttemptId = null;
-        await startOutputTask(candidate, '', null, null, null, taskId);
+        await startOutputTask(candidate, '',
+            candidate.sourceType === 'input' ? candidate.sourceId : null,
+            candidate.sourceType === 'reading' ? candidate.sourceId : null,
+            candidate.sourceType === 'mini_unit' ? candidate.sourceId : todayPlan?.miniUnitId || null,
+            taskId);
         return;
     }
     if (module === 'exam') {
@@ -2704,6 +3037,19 @@ async function completePlanTask(exec: {
         return false;
     }
     let plan = result.plan;
+    const completedModule = taskModule(task);
+    if (completedModule === 'reading' || completedModule === 'input') {
+        const sourceSession = exec.sessionId;
+        // 只认刚完成的那个真实会话；同模块其他候选绝不顶替。
+        const candidate = outputTaskForSession({
+            data, module: completedModule, sessionId: sourceSession,
+            availableMinutes: task.minutes ?? 15, energy: planEnergy,
+            focusWords: (plan.focus?.words ?? []).map(w => ({ id: w.wordId, en: w.en })),
+        });
+        const handoff = handoffCompletedToOutput(plan, completedModule, sourceSession, candidate, Date.now());
+        if (handoff.ok)
+            plan = handoff.plan;
+    }
     if (exec.kind === 'yesterday-recall') {
         const saved = plan.yesterdayRecallResult as {
             sample?: RecallCandidate[];
@@ -2716,6 +3062,7 @@ async function completePlanTask(exec: {
     }
     if (exec.kind === 'closing-recall')
         plan.closingLoop = { ...((plan.closingLoop as Record<string, unknown>) ?? {}), status: 'awaiting-feedback', feedback: null };
+    plan = refreshPlanFocus(plan, focusRefreshInput(Date.now(), plan));
     plan.completedModules = [...new Set([...(plan.completedModules ?? []), taskModule(task)])];
     const savedPlan = await persistPlan(plan);
     if (savedPlan && exec.kind === 'closing-recall')
@@ -2734,6 +3081,34 @@ async function completePlanTask(exec: {
         inkMotion.beat(row ?? null, 'right');
     }
     return !!savedPlan;
+}
+/** 启动时让尚未开始的表达任务接上最近一次真实完成的阅读/输入。 */
+async function ensurePendingOutputHandoff(completed?: { module: 'reading' | 'input'; sessionId: string }): Promise<void> {
+    if (!todayPlan)
+        return;
+    const output = todayPlan.initialPlan.find(t => t.module === 'output' && (t.status === 'pending' || t.status === 'delayed'));
+    if (!output || output.startedAt)
+        return;
+    const latestReading = [...data.readingSessions].filter(s => s.detail?.state === 'completed').sort((a, b) => (b.at ?? 0) - (a.at ?? 0))[0];
+    const latestInput = [...data.inputSessions].filter(s => s.status === 'completed' && !!s.reflection).sort((a, b) => (b.completedAt ?? 0) - (a.completedAt ?? 0))[0];
+    const readingAt = latestReading?.at ?? 0;
+    const inputAt = latestInput?.completedAt ?? 0;
+    const module: 'reading' | 'input' | null = completed?.module ?? (readingAt >= inputAt && latestReading ? 'reading' : latestInput ? 'input' : null);
+    if (!module)
+        return;
+    const sessionId = completed?.sessionId ?? (module === 'reading' ? latestReading!.id : latestInput!.id);
+    if (output.targetSessionId === sessionId)
+        return;
+    // 精确构造：找不到该会话的可用候选时保持原有真实绑定，绝不退回同模块其他候选。
+    const candidate = outputTaskForSession({
+        data, module, sessionId, availableMinutes: output.minutes, energy: planEnergy,
+        focusWords: (todayPlan.focus?.words ?? []).map(w => ({ id: w.wordId, en: w.en })),
+    });
+    if (!candidate)
+        return;
+    const handoff = handoffCompletedToOutput(todayPlan, module, sessionId, candidate, Date.now());
+    if (handoff.ok)
+        todayPlan = await persistPlan(handoff.plan) ?? todayPlan;
 }
 // 启动恢复对账：领域会话已完成、但计划仍停在 started 时，用真实记录补写 done。
 // 没有证据的 started 不自动完成，也不清空——重新进入任务会恢复原会话。
@@ -3053,9 +3428,12 @@ function startLab(sentenceIds: string[], planTaskId: string | null, planTaskKind
     ungraded?: boolean;
     returnTo?: LabReturnTarget | null;
 } = {}): void {
-    const queue = sentenceIds.filter(id => sentenceRecords.some(s => s.id === id));
+    const queue = sentenceIds.filter(id => {
+        const sentence = sentenceRecords.find(s => s.id === id);
+        return !!sentence && buildLabPlan(sentence, readStructure(sentence.structure, sentence.id, sentence.text).structure).steps.length > 0;
+    });
     if (!queue.length) {
-        toast('没有可用的真实句子');
+        toast('这句暂时没有可用的拆句步骤，请换一条句子。');
         return;
     }
     labSession = { sessionId: `lab-${Date.now().toString(36)}`, queue, index: 0, planTaskId, planTaskKind, startedAt: Date.now(), current: null, finished: [], ungraded: !!opts.ungraded, returnTo: opts.returnTo ?? null };
@@ -3915,10 +4293,10 @@ function readingLibrary(): void {
       ${aiReadingPanelHTML()}
       <section class="panel"><div class="section-title">阅读库</div>
         <div class="actions">
-          <input id="read-search" placeholder="搜索标题或正文" value="${resc(readLibraryQuery.text ?? '')}" />
-          <select id="read-filter"><option value="all"${readLibraryQuery.readState === 'all' ? ' selected' : ''}>全部</option><option value="unread"${readLibraryQuery.readState === 'unread' ? ' selected' : ''}>未读</option><option value="unfinished"${readLibraryQuery.readState === 'unfinished' ? ' selected' : ''}>未完成</option><option value="read"${readLibraryQuery.readState === 'read' ? ' selected' : ''}>已读</option></select>
+          <input id="read-search" aria-label="搜索标题或正文" placeholder="搜索标题或正文" value="${resc(readLibraryQuery.text ?? '')}" />
+          <select id="read-filter" aria-label="阅读进度筛选"><option value="all"${readLibraryQuery.readState === 'all' ? ' selected' : ''}>全部</option><option value="unread"${readLibraryQuery.readState === 'unread' ? ' selected' : ''}>未读</option><option value="unfinished"${readLibraryQuery.readState === 'unfinished' ? ' selected' : ''}>未完成</option><option value="read"${readLibraryQuery.readState === 'read' ? ' selected' : ''}>已读</option></select>
         </div>
-        <div class="table-scroll"><table><thead><tr><th>文章</th><th>难度</th><th>操作</th></tr></thead><tbody>${list}</tbody></table></div>
+        <div class="table-scroll" role="region" aria-label="阅读材料列表" tabindex="0"><table><thead><tr><th>文章</th><th>难度</th><th>操作</th></tr></thead><tbody>${list}</tbody></table></div>
       </section></div>`;
     wireReadingLibrary();
 }
@@ -3946,7 +4324,6 @@ function wireReadingLibrary(): void {
         if (s && p)
             openReadingMaterial(p, s.id);
     }));
-    document.querySelectorAll<HTMLElement>('[data-read-file-label]').forEach(b => b.addEventListener('click', () => document.querySelector<HTMLInputElement>('#read-file')?.click()));
     on('#read-file', 'change', async (e) => {
         const file = (e.target as HTMLInputElement).files?.[0];
         if (!file)
@@ -4250,8 +4627,14 @@ function readingReader(): void {
         return readingLibrary();
     const chunk = readSession.detail?.chunks[readSession.detail.chunkIndex];
     const helpText = readHelpState.show ? readHelpState.text : '';
-    $('#main').innerHTML = `<div id="reading-page">${readerHTML({ passage: readPassage, session: readSession, tokens: readTokens, helpText, showHelp: readHelpState.show, sideOpen: readSideOpen })}</div>`;
+    $('#main').innerHTML = `<div id="reading-page">${readerHTML({ passage: readPassage, session: readSession, tokens: readTokens, helpText, showHelp: readHelpState.show, sideOpen: readSideOpen, focus: readFocus, selectedToken: readSelectedToken?.index })}</div>`;
     // 显式关联用于派生词等无法可靠自动还原的情况；不创建词条或掌握证据。
+    const selectedWord = document.querySelector<HTMLElement>('[data-tok][aria-pressed=true]');
+    if (selectedWord && readSelectedToken) {
+        selectedWord.classList.add('selected');
+        selectedWord.closest('.rsent')?.classList.add('is-annotated');
+        $('#read-word-cue').textContent = readSelectedToken.surface;
+    }
     document.querySelector('#read-side')?.insertAdjacentHTML('beforeend', '<details><summary>关联原文词形到词库词头</summary><p class="hint">先点原文中的词，再填已有英文词头；用于复数、时态或派生形式，不改变掌握度。</p><label>已有词头<input id="read-cloze-lemma" autocomplete="off"></label><button id="read-cloze-link" class="secondary">关联并标记为不认识</button></details>');
     on('#read-cloze-link', 'click', async () => {
         if (!readSession || !readSelectedToken || !readPassage) { toast('先点原文中的一个词'); return; }
@@ -4270,6 +4653,8 @@ function readingReader(): void {
         b.classList.add('selected');
         document.querySelectorAll<HTMLElement>('[data-tok][aria-pressed="true"]').forEach(x => x.setAttribute('aria-pressed', 'false'));
         b.setAttribute('aria-pressed', 'true');
+        document.querySelectorAll('.rsent.is-annotated').forEach(s => s.classList.remove('is-annotated'));
+        b.closest('.rsent')?.classList.add('is-annotated');
         const cue = document.querySelector<HTMLElement>('#read-word-cue');
         if (cue) {
             cue.textContent = readSelectedToken?.surface ?? '先选正文中的词';
@@ -4338,7 +4723,10 @@ function readingReader(): void {
         const sentence = (readPassage!.sentences ?? []).find(s => (readSelectedToken && s.index === readSelectedToken.sentenceIndex) || s.start >= (chunk?.start ?? 0));
         const type = level <= 2 ? 'grammar-card' : 'sentence-structure';
         upsertReadSession(requestHelp(readSession, { type, level, concept: null, now: Date.now() }));
-        readHelpState = { show: true, text: readingHelpText(level, sentence?.text ?? '') };
+        const reference = sentence
+            ? `<p class="reading-quote-label">第 ${sentence.index + 1} 句</p><blockquote lang="en">${esc(sentence.text)}</blockquote>`
+            : '';
+        readHelpState = { show: true, text: reference + readingHelpText(level, sentence?.text ?? '') };
         await persistReading();
         render();
     }));
@@ -4380,7 +4768,18 @@ function readingReader(): void {
             return;
         await enterReread();
     });
-    // 辅助面板：只切 data-side，不重绘 → 阅读位置与选中词都保留
+    on('#reader-focus', 'click', e => {
+        const toggle = e.currentTarget as HTMLButtonElement;
+        const surface = document.querySelector<HTMLElement>('#reading-surface');
+        if (!surface) return;
+        readFocus = !readFocus;
+        surface.dataset.focus = readFocus ? 'on' : 'off';
+        toggle.setAttribute('aria-pressed', String(readFocus));
+        toggle.textContent = readFocus ? '显示导航' : '收起导航';
+        if (readFocus && readSideOpen) document.querySelector<HTMLButtonElement>('.reader-bar [data-reader-side-toggle]')?.click();
+        toggle.focus({ preventScroll: true });
+    });
+    // 辅助面板只切状态，保留正文、选词与进度。
     document.querySelectorAll<HTMLElement>('[data-reader-side-toggle]').forEach(b => b.addEventListener('click', () => {
         readSideToggled = true;
         readSideOpen = !readSideOpen;
@@ -4414,11 +4813,8 @@ function readingReader(): void {
             if (e.key !== 'Escape' || page !== 'reading' || readView !== 'reader' || !readSideOpen)
                 return;
             const sheet = document.querySelector<HTMLElement>('.reading-surface[data-side="open"]');
-            if (!sheet || !window.matchMedia?.('(max-width: 980px)').matches)
-                return;
-            readSideOpen = false;
-            sheet.dataset.side = 'closed';
-            document.querySelector<HTMLElement>('.reader-bar [data-reader-side-toggle]')?.focus();
+            if (!sheet) return;
+            document.querySelector<HTMLButtonElement>('.reader-bar [data-reader-side-toggle]')?.click();
         });
     }
 }
@@ -4558,6 +4954,9 @@ function readingWhole(): void {
             const minutes = Math.max(1, Math.round((Date.now() - (readingTask?.startedAt ?? planTask?.startedAt ?? done.at)) / 60000));
             await completePlanTask({ planTaskId, kind: 'reading', startedAt: readingTask?.startedAt ?? planTask?.startedAt ?? done.at, sessionId: done.id }, minutes);
             readingTask = null;
+        }
+        else {
+            await ensurePendingOutputHandoff({ module: 'reading', sessionId: done.id });
         }
         readView = 'result';
         render();
@@ -5135,7 +5534,7 @@ function installPageTestHook(): void {
                 openSessions: data.sessions.filter(s => !s.ended).length,
                 startingSession,
                 mainChildren: document.querySelectorAll('#main > *').length,
-                navActive: Array.from(document.querySelectorAll('[data-nav].active')).map(b => (b as HTMLElement).dataset.nav ?? ''),
+                navActive: Array.from(document.querySelectorAll('[data-nav][aria-current=page]')).map(b => (b as HTMLElement).dataset.nav ?? ''),
             };
         },
         /** 当前题面（只读）：验收脚本据此挑一个确定不是答案的选项去点，而不是靠猜。 */
@@ -5178,6 +5577,7 @@ async function boot() {
     try {
         todayPlan = (await loadPlan(dayKey(Date.now()))) ?? null;
         await reconcilePlanEvidence();
+        await ensurePendingOutputHandoff();
     }
     catch {
         todayPlan = null;
@@ -5367,25 +5767,30 @@ let aiTheme = '';
 let aiReadingTopic = '';
 let aiRunning: AbortController | null = null;
 let aiDelegated = false;
+type AILessonSnapshot = {
+    key: string;
+    planId: string;
+    focusBuiltAt: number | null;
+    theme: string;
+    unitTheme: string;
+    wordIds: string[];
+    targets: AiTargetPlan;
+};
 let aiSentenceResult: {
     text: string;
     zh: string;
     meta: Record<string, unknown>;
     quality: string;
-    /** Phase 16.3：这次请求真正用的目标（保存时不得重算） */
-    targets: AiTargetPlan;
-} | null = null;
+} & AILessonSnapshot | null = null;
 let aiReadingResult: {
     title: string;
     topic: string;
     passage: string;
-    /** Phase 16.3：这次请求真正用的目标（面板 / 请求 / 校验 / 保存一致） */
-    targets: AiTargetPlan;
     exercises: import('./aiValidate.ts').ExerciseTarget[];
     meta: Record<string, unknown>;
     quality: string;
     contentHash: string;
-} | null = null;
+} & AILessonSnapshot | null = null;
 function aiSettings(): AISettings {
     const s = data.settings;
     const legacy = { endpoint: s.endpoint, model: s.model, key: s.rememberKey ? s.key : (s.ai?.key ?? s.key) };
@@ -5415,7 +5820,27 @@ function aiReady(): {
         return { ok: false, reason: bad.message };
     return { ok: true, reason: '' };
 }
+function planFocusWordObjects(): Word[] {
+    const ids = todayPlan?.focus?.words.map(w => w.wordId) ?? [];
+    if (!ids.length)
+        return [];
+    const byId = new Map(data.words.map(w => [w.id, w]));
+    return ids.map(id => byId.get(id)).filter((w): w is Word => !!w).slice(0, 3);
+}
+function planFocusGrammar(): Array<{
+    id: string;
+    name: string;
+    description: string;
+}> {
+    return (todayPlan?.focus?.grammar ?? []).slice(0, 2).map(g => {
+        const def = conceptById(g.conceptId);
+        return { id: g.conceptId, name: def?.name ?? g.name, description: def?.description ?? g.name };
+    });
+}
 function aiWeakWords(): Word[] {
+    const focus = planFocusWordObjects();
+    if (focus.length)
+        return focus;
     return data.words.filter(isWeak).sort((a, b) => priority(b) - priority(a)).slice(0, 3);
 }
 function aiWeakGrammar(): Array<{
@@ -5423,6 +5848,9 @@ function aiWeakGrammar(): Array<{
     name: string;
     description: string;
 }> {
+    const focus = planFocusGrammar();
+    if (focus.length)
+        return focus;
     return weakConcepts(GRAMMAR_TAXONOMY, data.grammarAttempts).slice(0, 2).map(w => {
         const def = conceptById(w.conceptId);
         return { id: w.conceptId, name: w.name, description: def?.description ?? w.name };
@@ -5440,14 +5868,49 @@ function aiWeakGrammar(): Array<{
  * 于是句库里的目标语法会变成「—」。现在目标只在这里定一次。
  */
 function aiConfusionNote(): string {
-    const pair = topConfusion(aiWeakWords(), data.words);
-    return pair ? `你练习「${pair.word.en}」时选成「${pair.mistaken.en}」${pair.times} 次，这次用语境区分两者。` : '';
+    const weak = aiWeakWords();
+    const pair = topConfusion(weak, data.words);
+    if (pair)
+        return `你练习「${pair.word.en}」时选成「${pair.mistaken.en}」${pair.times} 次，这次用语境区分两者。`;
+    // 只带一条真实最近错误，不发送整段学习历史。
+    const focusIds = new Set(weak.map(w => w.id));
+    const lastWrong = [...data.records].filter(r => !r.correct && focusIds.has(r.wordId)).sort((a, b) => b.at - a.at)[0];
+    const word = lastWrong ? data.words.find(w => w.id === lastWrong.wordId) : null;
+    return word ? `最近一次回忆里「${word.en}」答错了，这次用语境再区分一次。` : '';
 }
 function aiTargets(): AiTargetPlan {
+    const focus = planFocusWordObjects();
+    if (focus.length) {
+        // 今日计划已选目标时，AI 面板与 Today 使用同一份目标子集；不额外拼入未计划的混淆词。
+        return aiTargetPlan({ words: focus, grammar: planFocusGrammar() as AiGrammarTarget[] });
+    }
     const weak = aiWeakWords();
     const pair = topConfusion(weak, data.words);
     const targets = pair ? [pair.word, pair.mistaken, ...weak.filter(w => w.en !== pair.word.en && w.en !== pair.mistaken.en)] : weak;
     return aiTargetPlan({ words: targets, grammar: aiWeakGrammar() as AiGrammarTarget[] });
+}
+function captureAILesson(kind: 'sentence' | 'reading'): AILessonSnapshot {
+    const targets = aiTargets();
+    const unit = activeUnitInData();
+    const planId = todayPlan?.id ?? '';
+    const focusBuiltAt = todayPlan?.focus?.builtAt ?? null;
+    const unitTheme = unit?.theme ?? '';
+    const theme = (kind === 'sentence' ? aiTheme : aiReadingTopic).trim() || unitTheme;
+    const sameWord = (left: string, right: string) => left.toLowerCase() === right.toLowerCase();
+    const wordIds = targets.words.flatMap(en => {
+        if (targets.wordsIsDefault) return [];
+        const target = todayPlan?.focus?.words.find(w => sameWord(w.en, en)) ?? data.words.find(w => sameWord(w.en, en));
+        const id = target && ('wordId' in target ? target.wordId : target.id);
+        return id ? [id] : [];
+    });
+    const key = JSON.stringify([planId, focusBuiltAt, unit?.id ?? '', unit?.dayIndex ?? null, theme, targets, wordIds]);
+    return { key, planId, focusBuiltAt, theme, unitTheme, wordIds, targets };
+}
+function activeAILesson(kind: 'sentence' | 'reading', snapshot: AILessonSnapshot): boolean {
+    return snapshot.key === captureAILesson(kind).key;
+}
+function noteStaleAILesson(): void {
+    toast('学习目标或主题已更新，请为当前目标重新生成。');
 }
 function aiErrorBlock(info: AIErrorInfo, issues: string[] = []): string {
     return `<div class="ai-error"><strong>${esc(info.message)}</strong><p>${esc(info.hint)}</p>${issues.length ? `<ul>${issues.slice(0, 6).map(i => `<li>${esc(i)}</li>`).join('')}</ul>` : ''}<p class="hint">本地功能不受影响：词库、复习、练习句、真实阅读材料与今日计划仍然可用。</p></div>`;
@@ -5467,7 +5930,7 @@ function aiSentencePanelHTML(): string {
     const disabled = !ready.ok || weak.length === 0;
     const why = !ready.ok ? ready.reason : weak.length === 0 ? '还没有弱词：先做几轮检索或阅读标记，AI 才知道该练什么。' : '';
     return `<section class="panel" id="ai-sentence-panel">
-    <div class="section-title"><h2>AI 定向句</h2><span class="chip">AI 生成 · 结构未验证</span></div>
+    <div class="section-title"><h2 tabindex="-1">AI 定向句</h2><span class="chip">AI 生成 · 结构未验证</span></div>
     <p class="hint">用你当前的真实薄弱词与语法点造一句练习句。${esc(EVIDENCE_NOTE)}</p>
     <div class="ai-targets">目标词：${weak.length ? plan.words.map(w => `<span class="chip">${esc(w)}</span>`).join('') : '<em>无</em>'}　语法：${plan.grammar.map(g => `<span class="chip">${esc(g.name)}${plan.grammarIsDefault ? '（默认）' : ''}</span>`).join('')}${plan.grammarIsDefault ? '<em class="muted">还没有薄弱语法，这次先用一个常见结构</em>' : ''}</div>
     ${aiConfusionNote() ? `<p class="hint">${esc(aiConfusionNote())}</p>` : ''}
@@ -5477,7 +5940,7 @@ function aiSentencePanelHTML(): string {
     <div id="ai-sentence-result">${aiSentenceResultHTML()}</div></section>`;
 }
 function aiSentenceResultHTML(): string {
-    if (!aiSentenceResult)
+    if (!aiSentenceResult || !activeAILesson('sentence', aiSentenceResult))
         return '';
     const r = aiSentenceResult;
     const targets = targetRowText(r.targets);
@@ -5506,7 +5969,7 @@ function aiReadingPanelHTML(): string {
     <div id="ai-reading-result">${aiReadingResultHTML()}</div></section>`;
 }
 function aiReadingResultHTML(): string {
-    if (!aiReadingResult)
+    if (!aiReadingResult || !activeAILesson('reading', aiReadingResult))
         return '';
     const r = aiReadingResult;
     return `<div class="ai-result"><h3>${esc(r.title)}</h3>
@@ -5542,15 +6005,17 @@ async function aiGenerateSentence(): Promise<void> {
         box.innerHTML = aiErrorBlock({ code: 'missing-model', message: '还没有弱词。', hint: '先做几轮词卡检索或读一篇文章并标记障碍，再来生成定向句。', retryable: false, status: null });
         return;
     }
-    const plan = aiTargets();
-    const requestKey = fnv1a(JSON.stringify(['sentence-1', cfg.endpoint, cfg.model, plan, aiTheme, aiConfusionNote()]));
+    const snapshot = captureAILesson('sentence');
+    const plan = snapshot.targets;
+    const confusion = aiConfusionNote();
+    const requestKey = fnv1a(JSON.stringify(['sentence-2', cfg.endpoint, cfg.model, plan, snapshot.theme, snapshot.unitTheme, confusion]));
     const cached = findReusable(data.aiGenerations, 'sentence', requestKey);
     const material = (cached?.output as { material?: unknown } | null)?.material;
     const sentence = cached?.quality.ok && validateSentence(material, {
         allowedWords: plan.words, grammarConceptIds: plan.grammar.map(g => g.id), minWords: 8, maxWords: 22,
     }).value;
     if (sentence && cached) {
-        aiSentenceResult = { text: sentence.sentence, zh: sentence.chinese ?? '', targets: plan,
+        aiSentenceResult = { ...snapshot, text: sentence.sentence, zh: sentence.chinese ?? '',
             quality: cached.quality.notes[0] ?? '', meta: { ...cached, attempts: cached.sourceMetadata.attempts } };
         box.innerHTML = aiSentenceResultHTML();
         toast('已复用这组目标的练习句。');
@@ -5574,12 +6039,12 @@ async function aiGenerateSentence(): Promise<void> {
         const r = await generateSentence({
             targetWords: plan.words,
             targetGrammar: plan.grammar.map(g => ({ id: g.id, name: g.name, description: g.description })),
-            theme: [aiTheme || 'daily life', aiConfusionNote()].filter(Boolean).join(' · '),
+            theme: [snapshot.theme || 'daily life', confusion].filter(Boolean).join(' · '),
             level: 'B1',
             minWords: 8, maxWords: 22,
             knownSample: data.words.filter(w => (w.state?.total ?? 0) > 0).slice(0, 20).map(w => w.en),
             knownCount: data.words.filter(w => (w.state?.total ?? 0) > 0).length,
-            miniUnit: data.miniUnits.find(u => u.status === 'active')?.theme ?? null,
+            miniUnit: snapshot.unitTheme || null,
             maxUnknownWords: 3,
             desired: 'medium',
             unknownWords: [],
@@ -5590,11 +6055,16 @@ async function aiGenerateSentence(): Promise<void> {
             toast('生成失败：' + r.error.message);
             return;
         }
-        aiSentenceResult = { text: r.value.sentence, zh: r.value.chinese ?? '', meta: r.meta as unknown as Record<string, unknown>, quality: summarizeQuality(r.quality), targets: plan };
         const now = Date.now();
-        const rec = buildGeneration('sentence', { requestKey, material: r.value }, r.meta, { ok: true, notes: [summarizeQuality(r.quality)] }, now);
+        const rec = buildGeneration('sentence', { requestKey, lesson: snapshot, material: r.value }, r.meta, { ok: true, notes: [summarizeQuality(r.quality)] }, now);
         await putItems('aiGenerations', [rec]);
         data.aiGenerations.push(rec);
+        if (!activeAILesson('sentence', snapshot)) {
+            if (box.isConnected) box.innerHTML = '';
+            noteStaleAILesson();
+            return;
+        }
+        aiSentenceResult = { ...snapshot, text: r.value.sentence, zh: r.value.chinese ?? '', meta: r.meta as unknown as Record<string, unknown>, quality: summarizeQuality(r.quality) };
         box.innerHTML = aiSentenceResultHTML();
         toast('已生成（AI 材料，不会提升掌握度）');
     }
@@ -5613,7 +6083,14 @@ async function aiGenerateSentence(): Promise<void> {
 async function aiAdoptSentence(): Promise<void> {
     if (!aiSentenceResult)
         return;
-    const text = aiSentenceResult.text.trim();
+    const result = aiSentenceResult;
+    if (!activeAILesson('sentence', result)) {
+        aiSentenceResult = null;
+        render();
+        noteStaleAILesson();
+        return;
+    }
+    const text = result.text.trim();
     const now = Date.now();
     const id = `sen.ai.${Math.abs([...text].reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 7)).toString(36)}`;
     const existing = sentenceRecords.find(x => x.id === id || x.text === text);
@@ -5623,17 +6100,16 @@ async function aiAdoptSentence(): Promise<void> {
     }
     // Phase 16.3：目标用「这次生成时真正发出去的那一份」，不再回头重算薄弱语法——
     // 否则没有薄弱语法时默认目标保存下来就成了空数组，句库里的「目标语法」会显示成「—」。
-    const plan = aiSentenceResult.targets;
-    const targetWordIds = data.words.filter(w => plan.words.includes(w.en)).map(w => w.id);
+    const plan = result.targets;
     const grammarNames = plan.grammar.map(g => `${g.name}${plan.grammarIsDefault ? '（默认）' : ''}`).join('、');
     const record: SentenceRecord = {
-        id, text, zh: aiSentenceResult.zh,
+        id, text, zh: result.zh,
         sourceType: 'ai', sourceId: 'ai.generate', attribution: 'AI 生成（结构未验证）',
-        grammarTags: plan.grammar.map(g => g.id), targetWordIds,
-        theme: aiTheme || 'AI 定向句', difficulty: 2,
+        grammarTags: plan.grammar.map(g => g.id), targetWordIds: result.wordIds,
+        theme: result.theme || 'AI 定向句', difficulty: 2,
         structure: heuristicStructure(id, text), structureProvenance: 'ai_unverified',
         createdBy: 'ai', createdAt: now, usedCount: 0, lastUsedAt: 0,
-        notes: `AI 生成：结构未验证，仅用于练习；语法计分不算在内。目标语法：${grammarNames}${plan.grammarIsDefault ? '（你没有待补的薄弱语法，这次用默认结构）' : ''}。规则检查：${aiSentenceResult.quality}。`,
+        notes: `AI 生成：结构未验证，仅用于练习；语法计分不算在内。目标语法：${grammarNames}${plan.grammarIsDefault ? '（你没有待补的薄弱语法，这次用默认结构）' : ''}。规则检查：${result.quality}。`,
     };
     await saveSentences([record]);
     sentenceRecords = [record, ...sentenceRecords];
@@ -5654,20 +6130,21 @@ async function aiGenerateReading(): Promise<void> {
     }
     const weak = aiWeakWords();
     const grammar = aiWeakGrammar();
-    const plan = aiTargets();
+    const snapshot = captureAILesson('reading');
+    const plan = snapshot.targets;
     if (!weak.length && !grammar.length && !aiObstacles().length) {
         box.innerHTML = aiErrorBlock({ code: 'missing-model', message: '还没有阅读障碍或弱项。', hint: '先读一篇真实文章，标记不会的词与读不懂的句子。', retryable: false, status: null });
         return;
     }
     const obstacles = aiObstacles();
-    const requestKey = fnv1a(JSON.stringify(['reading-1', cfg.endpoint, cfg.model, plan, aiReadingTopic, obstacles]));
+    const requestKey = fnv1a(JSON.stringify(['reading-2', cfg.endpoint, cfg.model, plan, snapshot.theme, obstacles]));
     const cached = findReusable(data.aiGenerations, 'reading', requestKey);
     const material = (cached?.output as { material?: unknown } | null)?.material;
     const reading = cached?.quality.ok && validateReading(material, {
         allowedGrammar: plan.grammar.map(g => g.id), expectedWords: plan.words, minWords: 90, maxWords: 230, minExercises: 3, maxExercises: 4,
     }).value;
     if (reading && cached) {
-        aiReadingResult = { ...reading, targets: plan, quality: cached.quality.notes[0] ?? '', contentHash: cached.contentHash,
+        aiReadingResult = { ...reading, ...snapshot, quality: cached.quality.notes[0] ?? '', contentHash: cached.contentHash,
             meta: { ...cached, attempts: cached.sourceMetadata.attempts } };
         box.innerHTML = aiReadingResultHTML();
         toast('已复用这组目标的练习文章。');
@@ -5688,7 +6165,7 @@ async function aiGenerateReading(): Promise<void> {
     box.innerHTML = '<p class="hint">正在生成练习文章（会核对例句、目标词和难度）……</p>';
     try {
         const r = await generateReading({
-            topic: aiReadingTopic || 'a small town by a river',
+            topic: snapshot.theme || 'a small town by a river',
             obstacles,
             targetWords: plan.words,
             targetGrammar: plan.grammar.map(g => ({ id: g.id, name: g.name })),
@@ -5706,14 +6183,19 @@ async function aiGenerateReading(): Promise<void> {
             toast('生成失败：' + r.error.message);
             return;
         }
-        aiReadingResult = {
-            title: r.value.title, topic: r.value.topic, passage: r.value.passage,
-            exercises: r.value.exercises,
-            meta: r.meta as unknown as Record<string, unknown>, quality: summarizeQuality(r.quality), contentHash: r.meta.contentHash, targets: plan,
-        };
-        const rec = buildGeneration('reading', { requestKey, material: r.value }, r.meta, { ok: true, notes: [summarizeQuality(r.quality)] }, Date.now());
+        const rec = buildGeneration('reading', { requestKey, lesson: snapshot, material: r.value }, r.meta, { ok: true, notes: [summarizeQuality(r.quality)] }, Date.now());
         await putItems('aiGenerations', [rec]);
         data.aiGenerations.push(rec);
+        if (!activeAILesson('reading', snapshot)) {
+            if (box.isConnected) box.innerHTML = '';
+            noteStaleAILesson();
+            return;
+        }
+        aiReadingResult = {
+            ...snapshot, title: r.value.title, topic: r.value.topic, passage: r.value.passage,
+            exercises: r.value.exercises,
+            meta: r.meta as unknown as Record<string, unknown>, quality: summarizeQuality(r.quality), contentHash: r.meta.contentHash,
+        };
         box.innerHTML = aiReadingResultHTML();
         toast('已生成强化文章（AI 写的，不是真文章）');
     }
@@ -5731,6 +6213,12 @@ async function aiGenerateReading(): Promise<void> {
 async function aiSaveReading(): Promise<void> {
     if (!aiReadingResult)
         return;
+    if (!activeAILesson('reading', aiReadingResult)) {
+        aiReadingResult = null;
+        render();
+        noteStaleAILesson();
+        return;
+    }
     const existing = data.passages.find(p => p.sourceType === 'ai_reinforcement' && p.contentHash === aiReadingResult?.contentHash);
     if (existing) {
         aiReadingResult = null;
@@ -5751,6 +6239,7 @@ async function aiSaveReading(): Promise<void> {
             origin: 'ai_reinforcement', prompt: String(aiReadingResult.meta.promptVersion ?? ''), model: String(aiReadingResult.meta.model ?? ''),
             grammarTargets: aiReadingResult.targets.grammar.map(g => g.id).join(','),
             targetWords: aiReadingResult.targets.words.join(','),
+            dailyPlanId: aiReadingResult.planId, focusBuiltAt: String(aiReadingResult.focusBuiltAt ?? ''),
             targetsAreDefault: String(aiReadingResult.targets.grammarIsDefault || aiReadingResult.targets.wordsIsDefault),
         },
     };
