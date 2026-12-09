@@ -155,3 +155,17 @@ test('一次回复被供应商截断时，诊断保留阶段且不复制文本',
     assert.equal(result.ok, false);
     assert.deepEqual(result.firstFailure, { stage: 'transport', issues: ['finish_reason: length'], responseChars: partial.length, responseShape: null });
 });
+test('当前契约派生纠错标记并保留重大问题；历史反馈的冲突仍拒绝', async () => {
+    const contradictory = payload({ promptVersion: OUTPUT_PROMPT_VERSION, noCorrectionNeeded: true, corrections: [] });
+    assert.equal(validateOutputFeedback(contradictory, ctx).ok, false);
+    const result = await diagnoseOutput({
+        ...ctx, taskType: 'one_sentence', topic: '', communicationGoal: spec.communicationGoal, targetWords: [],
+        targetWordIds: [], targetGrammar: [], grammarConceptIds: ['g.tense'], materialExcerpt: '', learnerLevel: 'beginner',
+    }, normalizeAIConfig({ endpoint: 'https://example.test/v1', model: 'fixture', key: 'fixture', maxRetries: 0, structuredMode: 'json_object' }), {
+        fetchImpl: async () => Response.json({ choices: [{ message: { content: JSON.stringify(contradictory) } }] }),
+    });
+    assert.ok(result.ok);
+    assert.equal(result.feedback.noCorrectionNeeded, false);
+    assert.equal(result.feedback.priorityIssues[0]?.severity, 'major');
+    assert.equal(result.feedback.priorityIssues[0]?.original, 'go');
+});

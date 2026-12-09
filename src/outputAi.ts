@@ -55,7 +55,6 @@ function liveContractIssues(value: unknown): string[] {
     const issues = ['priorityIssues', 'corrections', 'strengths', 'grammarConceptIds', 'targetWordIds', 'confirmedTargetWords']
         .filter(field => !Array.isArray(response[field])).map(field => `${field} 必须是数组`);
     if (response.promptVersion !== OUTPUT_PROMPT_VERSION) issues.push('promptVersion 与本次请求不一致');
-    if (typeof response.noCorrectionNeeded !== 'boolean') issues.push('noCorrectionNeeded 必须是布尔值');
     if (!Object.hasOwn(response, 'upgrade')) issues.push('upgrade 缺失；无需升级时填写 null');
     return issues;
 }
@@ -137,7 +136,7 @@ export async function diagnoseOutput(input: DiagnoseInput, cfg: AIProviderConfig
                 continue;
             }
             const shapeIssues = liveContractIssues(parsed.value);
-            const checked = validateOutputFeedback(groundUniqueQuotes(parsed.value, input.text), ctx);
+            const checked = validateOutputFeedback(groundUniqueQuotes(parsed.value, input.text), ctx, { deriveCorrectionFlag: true });
             if (!checked.ok || shapeIssues.length) {
                 lastIssues = [...shapeIssues, ...(!checked.ok ? checked.issues : [])];
                 saveFailure('contract', lastIssues, res.text, parsed.value);

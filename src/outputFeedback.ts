@@ -211,7 +211,7 @@ function checkUpgrade(raw: unknown, text: string, issues: string[]): OutputUpgra
     return { original, suggested, why, changes, newGrammar, newWords, singleDimension };
 }
 /** 结构化校验 + 语义/引用的硬约束 */
-export function validateOutputFeedback(value: unknown, ctx: FeedbackContext): FeedbackCheck {
+export function validateOutputFeedback(value: unknown, ctx: FeedbackContext, options?: { deriveCorrectionFlag: boolean }): FeedbackCheck {
     if (!isObj(value))
         return { ok: false, issues: ['反馈不是 JSON 对象'] };
     const issues: string[] = [];
@@ -279,7 +279,9 @@ export function validateOutputFeedback(value: unknown, ctx: FeedbackContext): Fe
         warnings.push('缺少 uncertainty：模型应说明自己不确定的地方');
     const all = [...priorityIssues, ...corrections];
     const hasSerious = all.some(s => s.severity === 'blocking' || s.severity === 'major');
-    const noCorrectionNeeded = value.noCorrectionNeeded === true;
+    const noCorrectionNeeded = options?.deriveCorrectionFlag
+        ? all.every(span => span.severity === 'style')
+        : value.noCorrectionNeeded === true;
     if (noCorrectionNeeded && hasSerious)
         issues.push('noCorrectionNeeded=true 但存在 blocking/major 问题，自相矛盾');
     if (!noCorrectionNeeded && all.length === 0)
