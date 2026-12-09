@@ -1,4 +1,4 @@
-import type { Data, Settings, Word, WordExposure, GrammarAttempt, GrammarConcept, SentenceAttempt, SentenceRecord, ReviewRecord, StudySession, MigrationRecord } from './types.ts';
+import type { Data, Settings, Word, WordBook, WordExposure, GrammarAttempt, GrammarConcept, SentenceAttempt, SentenceRecord, ReviewRecord, StudySession, MigrationRecord } from './types.ts';
 import { defaults, fsrsDefaults } from './types.ts';
 import { validSettings, validNewWordGoal } from './core.ts';
 import { normalizeSpelling } from './spelling.ts';
@@ -291,6 +291,36 @@ export async function putItems(name: DataStoreName, items: unknown[]) {
         tx.objectStore(name).put(x);
     await p;
     if (name === 'sessions') for (const s of items) completedStudy(s as StudySession);
+}
+/**
+ * 词书导入的唯一写入路径：只碰 books / words。
+ * 不 replaceData（那会清空并重写整库快照），不覆盖已有词条 ID 或其调度状态。
+ * 新词必须使用新 ID；任何 ID 冲突都会让整个事务回滚，不留半套数据。
+ */
+export async function saveImportedBook(book: WordBook, words: Word[]): Promise<void> {
+    await openDB();
+    if (words.some(w => w.bookId !== book.id))
+        throw Error('导入词条与词书 ID 不一致');
+    const tx = db.transaction(['books', 'words'], 'readwrite');
+    const p = done(tx);
+    try {
+        const books = tx.objectStore('books');
+        if (await req(books.get(book.id)))
+            throw Error('这本词书已经存在，不会覆盖');
+        books.add(book);
+        const store = tx.objectStore('words');
+        for (const w of words)
+            store.add(w);
+    }
+    catch (e) {
+        try {
+            tx.abort();
+        }
+        catch { }
+        await p.catch(() => { });
+        throw e;
+    }
+    await p;
 }
 export async function saveAnswer(word: Word, record: ReviewRecord, session: StudySession) { const tx = db.transaction(['words', 'records', 'sessions'], 'readwrite'); const p = done(tx); tx.objectStore('words').put(word); tx.objectStore('records').put(record); tx.objectStore('sessions').put(session); await p; completedStudy(session); }
 // Preview 结果落盘（Phase 2.6）：word 与可选 exposure 单事务写入

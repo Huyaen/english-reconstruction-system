@@ -24,16 +24,18 @@ export function sessionEvidence(session: InputSession, now = Date.now()): InputE
             meta: { reportedWatchedMinutes: reported, basis: 'self_report', note: '观看曝光，不等于理解或掌握' },
         });
     }
-    out.push({
-        id: evidenceId(session.id, 'self_report'), sourceId: session.sourceId, sessionId: session.id,
-        evidenceType: 'self_report', at: session.completedAt ?? now, confidence: spec.evidenceConfidence,
-        provenance: 'user_supplied',
-        meta: {
-            mode, captionMode: session.reflection.captionMode, comprehension: session.reflection.comprehension,
-            difficultyReasons: session.reflection.difficultyReasons, translationDependence: session.translationDependence ?? null,
-            note: session.reflection.captionMode !== 'none' ? '字幕辅助下的自评，不能当作独立听力' : '无字幕自评仍是自报数据',
-        },
-    });
+    if (session.reflection.comprehension != null) {
+        out.push({
+            id: evidenceId(session.id, 'self_report'), sourceId: session.sourceId, sessionId: session.id,
+            evidenceType: 'self_report', at: session.completedAt ?? now, confidence: spec.evidenceConfidence,
+            provenance: 'user_supplied',
+            meta: {
+                mode, captionMode: session.reflection.captionMode, comprehension: session.reflection.comprehension,
+                difficultyReasons: session.reflection.difficultyReasons, translationDependence: session.translationDependence ?? null,
+                note: session.reflection.captionMode !== 'none' ? '字幕辅助下的自评，不能当作独立听力' : '无字幕自评仍是自报数据',
+            },
+        });
+    }
     const produced = !!(session.reflection.summary || session.reflection.retelling || session.reflection.mainIdea || (session.reflection.keyPoints ?? []).length);
     if (produced) {
         out.push({

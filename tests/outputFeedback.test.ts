@@ -46,6 +46,14 @@ test('引用不存在的原文位置必须整条拒绝', () => {
         return;
     assert.match(r.issues.join(' '), /位置不成立/);
 });
+test('目标词确认必须属于本次目标且正文实际出现', () => {
+    const checked = validateOutputFeedback(payload({ confirmedTargetWords: ['SCHOOL', 'park', 'like'] }), {
+        ...ctx, targetWords: ['school', 'park'],
+    });
+    assert.equal(checked.ok, true);
+    if (checked.ok)
+        assert.deepEqual(checked.value.confirmedTargetWords, ['school']);
+});
 test('越界字段被拒绝：无 strengths、优先级超过 3 条、scope 不匹配', () => {
     assert.equal(validateOutputFeedback(payload({ strengths: [] }), ctx).ok, false);
     const many = [0, 1, 2, 3].map(i => ({ type: 'other', original: TEXT[i], proposed: 'X', start: i, end: i + 1, explanation: '这是一处修改建议', severity: 'minor', confidence: 0.6 }));

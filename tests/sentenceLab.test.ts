@@ -61,6 +61,17 @@ test('结构不确定的句子：流程标注不确定，且不生成主谓判�
     assert.ok(plan.notes.some(n => n.includes('可能不完整')));
     assert.deepEqual(plan.steps.map(s => s.kind), ['meaning'], '无结构时只问意义，不伪造成分判定');
 });
+test('真实短句结构未审校时可以练明确可见的情态动词组合', () => {
+    const record = { ...rec('sen.curated.nested-01'), id: 'sen.user.modal',
+        text: 'These changes will affect all regions of Earth.', zh: '', structure: null,
+        structureProvenance: 'none' as const, sourceType: 'user' as const };
+    const structure = readStructure(record.structure, record.id, record.text).structure;
+    const plan = buildLabPlan(record, structure);
+    assert.equal(plan.uncertain, true);
+    assert.deepEqual(plan.steps.map(step => step.id), ['modal-pair']);
+    const step = plan.steps[0];
+    assert.equal(step.options.find(option => option.id === step.correctId)?.label, 'will affect');
+});
 test('评估与反馈：正确/错误/部分正确都给具体解释，错误类型可追踪', () => {
     const { plan } = planOf('sen.curated.relative-01');
     const subject = plan.steps.find(s => s.kind === 'subject')!;

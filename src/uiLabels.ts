@@ -74,6 +74,7 @@ export const INPUT_STATUS_TEXT: Record<string, string> = {
 };
 /** 输入材料类型 */
 export const INPUT_TYPE_TEXT: Record<string, string> = {
+    audio: '音频',
     youtube: 'YouTube',
     bilibili: 'Bilibili',
     article: '文章',

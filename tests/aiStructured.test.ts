@@ -85,6 +85,12 @@ test('句子契约：合法通过；缺字段/多字段/枚举错/目标词越�
     // 句子契约不拦 HTML（质量门拦），但这里至少要能通过结构校验
     assert.equal(html.value?.sentence.includes('<script>'), true);
 });
+test('句法拆分不得声明句子中没有的成分', () => {
+    const grounded = { clauses: [{ subject: 'The engineers', verb: 'had reconstructed', object: 'the bridge' }] };
+    assert.ok(validateSentence({ ...SENTENCE_OK, structure: grounded }, SENTENCE_SPEC).value);
+    const invented = { clauses: [{ subject: 'The mayor', verb: 'had reconstructed', object: 'the bridge' }] };
+    assert.ok(validateSentence({ ...SENTENCE_OK, structure: invented }, SENTENCE_SPEC).issues.some(i => i.path === '$.structure.clauses[0]'));
+});
 test('阅读契约：证据句必须逐字来自正文；答案键/选项/HTML 都被检查', () => {
     const ok = validateReading(readingOk(), { allowedGrammar: ['clause.adverbial'], minWords: 40, maxWords: 120, minExercises: 3, maxExercises: 4 });
     assert.equal(ok.issues.length, 0, JSON.stringify(ok.issues));

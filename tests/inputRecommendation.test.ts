@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { Data, InputSession, InputSource, Transcript } from '../src/types.ts';
 import { emptyData } from '../src/db.ts';
+import { collectDiagnostics } from '../src/diagnosticsCollect.ts';
+import { recentRange } from '../src/diagnosticsModel.ts';
 import { activitySignals, addInterest, emptyProfile, normalizeProfile, resetInterests, SIGNAL_WEIGHTS } from '../src/interestProfile.ts';
 import { createInputSource } from '../src/inputSource.ts';
 import { createInputSession, submitInputReflection, completeInputSession, startInputSession } from '../src/inputSession.ts';
@@ -194,6 +196,18 @@ test('证据：自评与产出分开记录，且没有任何听力分数', () =>
     assert.ok(ev.some(e => e.evidenceType === 'output_attempt'));
     assert.equal(ev.some(e => e.evidenceType === 'independent_comprehension'), false);
     assert.equal(JSON.stringify(ev).includes('score'), false);
+});
+test('未填理解度不产生自评证据或统计样本，明确填 0 正常记录', () => {
+    const rated = sessionFor(source());
+    const blank = { ...rated, id: 'blank', comprehension: null, reflection: { ...rated.reflection!, comprehension: null } };
+    const zero = { ...rated, id: 'zero', comprehension: 0, reflection: { ...rated.reflection!, comprehension: 0 } };
+    assert.deepEqual(sessionEvidence(blank, NOW).map(e => e.evidenceType), ['watching_exposure', 'output_attempt']);
+    assert.equal(sessionEvidence(zero, NOW).find(e => e.evidenceType === 'self_report')?.meta?.comprehension, 0);
+    const d = data({ inputSessions: [blank, zero] });
+    assert.deepEqual(inputAnalytics(d, NOW).comprehensionSeries.map(s => s.value), [0]);
+    const metric = collectDiagnostics(d, recentRange(NOW, 7)).metrics.find(m => m.id === 'input.comprehension');
+    assert.equal(metric?.sample, 1);
+    assert.equal(metric?.value, 0);
 });
 test('证据：重复完成/重复写入是幂等的（同 id 只保留一条）', () => {
     const done = sessionFor(source());

@@ -4,9 +4,79 @@
 import type { OutputErrorSpan, OutputErrorType, OutputFeedback, OutputFeedbackScope, OutputMeaningBasis, OutputTaskSpec, OutputUpgrade } from './types.ts';
 import { countWords } from './outputTask.ts';
 import { LANGUAGE_ERROR_TYPES, spanIsGrounded } from './outputDiagnosis.ts';
+import { findWord } from './outputEvidence.ts';
 import { fnv1a } from './prompts/registry.ts';
 export function outputFeedbackRequestKey(attemptId: string, promptVersion: string, text: string): string {
     return `${attemptId}|${promptVersion}|${parseInt(fnv1a(text), 16).toString(36)}`;
+}
+/**
+ * 反馈的完整来源快照：缓存复用前必须和当前上下文逐项相同。
+ * 键（outputFeedbackRequestKey）只保证 attempt + 版本 + 原文，跨模块还在用；
+ * 任务/材料/目标变了但原文没变时，只有这份快照能拦住“张冠李戴”的旧反馈。
+ */
+export interface FeedbackProvenance {
+    attemptId: string;
+    promptVersion: string;
+    textHash: string;
+    taskId: string;
+    taskType: string;
+    sourceType: string;
+    sourceId: string;
+    goalHash: string;
+    scope: OutputFeedbackScope;
+    sourceProvenance: string;
+    targetWords: string[];
+    targetWordIds: string[];
+    targetGrammar: string[];
+    materialHash: string;
+}
+export function feedbackTextHash(text: string): string {
+    return fnv1a(String(text ?? ''));
+}
+export function buildFeedbackProvenance(input: {
+    attemptId: string;
+    text: string;
+    spec: OutputTaskSpec;
+    scope: OutputFeedbackScope;
+    sourceProvenance: string;
+    promptVersion: string;
+    targetWords?: string[];
+    targetWordIds?: string[];
+    materialText?: string;
+}): FeedbackProvenance {
+    const words = input.targetWords ?? input.spec.targetWords ?? [];
+    return {
+        attemptId: input.attemptId,
+        promptVersion: input.promptVersion,
+        textHash: feedbackTextHash(input.text),
+        taskId: String(input.spec.id ?? ''),
+        taskType: String(input.spec.taskType ?? ''),
+        sourceType: String(input.spec.sourceType ?? ''),
+        sourceId: String(input.spec.sourceId ?? ''),
+        goalHash: fnv1a(String(input.spec.communicationGoal ?? '')),
+        scope: input.scope,
+        sourceProvenance: input.sourceProvenance,
+        targetWords: [...new Set(words.map(w => String(w).trim().toLowerCase()).filter(Boolean))].sort(),
+        targetWordIds: [...new Set((input.targetWordIds ?? []).map(String).filter(Boolean))].sort(),
+        targetGrammar: [...new Set((input.spec.targetGrammar ?? []).map(String).filter(Boolean))].sort(),
+        materialHash: fnv1a(String(input.materialText ?? '')),
+    };
+}
+/** 逐项比较：返回不一致的字段名，空数组 = 完全一致 */
+export function feedbackProvenanceDiff(stored: FeedbackProvenance | null | undefined, current: FeedbackProvenance): string[] {
+    if (!stored)
+        return ['provenance'];
+    const keys: (keyof FeedbackProvenance)[] = ['attemptId', 'promptVersion', 'textHash', 'taskId', 'taskType', 'sourceType',
+        'sourceId', 'goalHash', 'scope', 'sourceProvenance', 'targetWords', 'targetWordIds', 'targetGrammar', 'materialHash'];
+    const bad: string[] = [];
+    for (const k of keys) {
+        const a = stored[k];
+        const b = current[k];
+        const same = Array.isArray(a) || Array.isArray(b) ? JSON.stringify(a ?? []) === JSON.stringify(b ?? []) : a === b;
+        if (!same)
+            bad.push(String(k));
+    }
+    return bad;
 }
 const ERROR_TYPES: OutputErrorType[] = ['tense', 'subject_verb_agreement', 'article', 'preposition', 'word_form', 'word_order', 'clause_structure', 'missing_subject', 'missing_predicate', 'vocabulary_choice', 'collocation', 'reference', 'coherence', 'meaning_ambiguity', 'other'];
 const SEVERITIES: OutputErrorSpan['severity'][] = ['blocking', 'major', 'minor', 'style'];
@@ -24,6 +94,13 @@ export interface FeedbackContext {
     grammarConceptIds?: string[];
     /** 允许关联的目标词（小写英文即可；没有就传空） */
     targetWords?: string[];
+    /**
+     * 目标词的稳定 id（可选）。
+     * 调用方手里通常只有 id；模型看到的是英文词，回填时两种都合法，
+     * 所以校验必须同时接受 targetWords（英文）与 targetWordIds（id），
+     * 否则会把正确的回填当成越界。
+     */
+    targetWordIds?: string[];
 }
 export type FeedbackCheck = {
     ok: true;
@@ -45,6 +122,19 @@ function arr(v: unknown): unknown[] {
 }
 function num(v: unknown): number | null {
     return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+/** 白名单是英文名还是 id：两种都算（旧调用方只给英文名，新调用方给 id） */
+export function hasWordWhitelist(ctx: Pick<FeedbackContext, 'targetWords' | 'targetWordIds'>): boolean {
+    return (ctx.targetWords?.length ?? 0) > 0 || (ctx.targetWordIds?.length ?? 0) > 0;
+}
+/** 模型回填的目标词可以是英文词或 id；大小写不敏感 */
+export function matchesTargetWord(token: string, ctx: Pick<FeedbackContext, 'targetWords' | 'targetWordIds'>): boolean {
+    const t = String(token ?? '').trim().toLowerCase();
+    if (!t)
+        return false;
+    const names = (ctx.targetWords ?? []).map(w => String(w).trim().toLowerCase());
+    const ids = (ctx.targetWordIds ?? []).map(w => String(w).trim().toLowerCase());
+    return names.includes(t) || ids.includes(t);
 }
 function checkSpan(raw: unknown, text: string, i: number, issues: string[], ctx: FeedbackContext): OutputErrorSpan | null {
     if (!isObj(raw)) {
@@ -180,6 +270,9 @@ export function validateOutputFeedback(value: unknown, ctx: FeedbackContext): Fe
         if (ctx.grammarConceptIds && !ctx.grammarConceptIds.includes(id))
             issues.push(`grammarConceptIds 引用了不存在的概念：${id}`);
     const targetWordIds = arr(value.targetWordIds).map(str).filter(Boolean).slice(0, 8);
+    const attemptedTargets = (ctx.targetWords ?? []).filter(word => findWord(ctx.text, word));
+    const confirmations = new Set(arr(value.confirmedTargetWords).slice(0, 8).map(word => str(word).toLowerCase()));
+    const confirmedTargetWords = attemptedTargets.filter(word => confirmations.has(word.toLowerCase()));
     const nextPractice = str(value.nextPractice);
     if (!nextPractice)
         issues.push('nextPractice 必须给一个可执行的下一步');
@@ -197,9 +290,9 @@ export function validateOutputFeedback(value: unknown, ctx: FeedbackContext): Fe
     const claim = `${strengths.join(' ')} ${str(value.meaningBasis)} ${str(value.uncertainty)}`;
     if (ctx.scope === 'language_only' && /(事实|内容)(完全)?(正确|准确)|accurately (summari[sz]ed|describes)|factually correct/i.test(claim))
         issues.push('language_only 反馈不能宣称用户对材料内容的理解"事实正确"');
-    // targetWordIds 必须真实存在（调用方给的白名单）
+    // targetWordIds 必须真实存在：白名单里可能是英文名、id 或两者都有
     for (const id of targetWordIds)
-        if (ctx.targetWords && ctx.targetWords.length && !ctx.targetWords.includes(id) && !/^w_/.test(id))
+        if (hasWordWhitelist(ctx) && !matchesTargetWord(id, ctx) && !/^w_/.test(id))
             warnings.push(`targetWordIds 中的 ${id} 不在本次目标词内`);
     if (issues.length)
         return { ok: false, issues, partial: value };
@@ -216,6 +309,7 @@ export function validateOutputFeedback(value: unknown, ctx: FeedbackContext): Fe
             corrections,
             grammarConceptIds,
             targetWordIds,
+            confirmedTargetWords,
             upgrade,
             nextPractice,
             feedbackScope,

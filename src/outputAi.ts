@@ -71,7 +71,8 @@ export async function diagnoseOutput(input: DiagnoseInput, cfg: AIProviderConfig
         sourceProvenance: input.materialExcerpt ? 'user_text+material_excerpt' : 'user_text',
         promptVersion: OUTPUT_PROMPT_VERSION,
         grammarConceptIds: input.grammarConceptIds,
-        targetWords: input.targetWordIds,
+        targetWords: input.targetWords,
+        targetWordIds: input.targetWordIds,
     };
     const built = OUTPUT_DIAGNOSE_PROMPT.build(input);
     const promptHash = OUTPUT_DIAGNOSE_PROMPT.fingerprint();

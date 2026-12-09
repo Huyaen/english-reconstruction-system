@@ -2,7 +2,7 @@
 // 约束：所有写入都经 miniUnitStore 的 revision 校验；重复点击不会重复晋级/重复写证据。
 import type { Data, MiniUnit, Passage, UnitCompletionEvaluation } from './types.ts';
 import { applyUnitEvent, dayKind, evaluateUnit, nextDay, provenanceOf, readiness, snapshotRef, stageOf, UNIT_RULES, type UnitEvent } from './miniUnit.ts';
-import { collectUnitEvidence, dayEvidenceIds } from './miniUnitEvidence.ts';
+import { collectUnitEvidence, dayEvidenceIds, dayTransferEvidence } from './miniUnitEvidence.ts';
 import { createUnit, saveUnit } from './miniUnitStore.ts';
 import { planDay, transferEvidence, type DayPlanSpec } from './miniUnitProgression.ts';
 import { recommendThemes, selectTargetGrammar, selectTargetVocabulary, type ThemeRecommendation } from './miniUnitSelection.ts';
@@ -211,28 +211,19 @@ function coldSession(data: Data, unit: MiniUnit) {
     }
     return null;
 }
-/** 迁移：必须是与 材料 不同的真实材料，且没有用过辅助 */
+/** 迁移：只认 Day 3 窗口内完成的新的同主题真实材料，且没有用过辅助 */
 function transferFromSessions(data: Data, unit: MiniUnit) {
-    const rows = data.readingSessions
-        .filter(s => s.passageId !== unit.anchorMaterialId && s.at >= (unit.startedAt || 0))
-        .filter(s => {
-        const p = data.passages.find(x => x.id === s.passageId);
-        return !!p && p.sourceType !== 'ai' && p.sourceType !== 'ai_reinforcement';
-    })
-        .sort((a, b) => a.at - b.at);
-    const s = rows[rows.length - 1];
-    if (!s)
+    const candidate = dayTransferEvidence(data, unit, 3);
+    if (!candidate)
         return null;
-    const comprehension = s.secondPassComprehension ?? s.firstPassComprehension ?? null;
-    const helped = (s.detail?.helps.length ?? 0) > 0;
     const ev = collectUnitEvidence(data, unit);
     return transferEvidence({
         unit,
-        passage: data.passages.find(p => p.id === s.passageId),
-        sessionId: s.id,
-        at: s.at,
-        comprehension,
-        independent: !helped,
+        passage: candidate.passage,
+        sessionId: candidate.session.id,
+        at: candidate.at,
+        comprehension: candidate.comprehension,
+        independent: candidate.independent,
         targetWordRecall: ev.independentRecall,
         grammarObserved: ev.grammar.some(g => g.correct > 0),
     });

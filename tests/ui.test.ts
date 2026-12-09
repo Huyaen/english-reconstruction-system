@@ -46,8 +46,7 @@ test('real application DOM import, double-start protection, keyboard and reload 
         await until(() => !!w.document.querySelector('[data-mode="quick"]'));
         click(w, '[data-mode="quick"]');
         click(w, '[data-mode="quick"]');
-        await until(() => !!w.document.querySelector('.answers'));
-        await new Promise(r => setTimeout(r, 80));
+        await until(() => !!w.document.querySelector('.answers[aria-busy=false]'));
         click(w, '#quit');
         await until(() => !!w.document.querySelector('#resume'));
         // Read resulting persistence through IDB adapter, not app internals.
@@ -56,19 +55,17 @@ test('real application DOM import, double-start protection, keyboard and reload 
         assert.equal(sessions.filter(s => !s.ended).length, 1, 'double clicking must not create duplicate sessions');
         db.close();
         click(w, '#resume');
-        await until(() => !!w.document.querySelector('.answers'));
-        await new Promise(r => setTimeout(r, 80));
+        await until(() => !!w.document.querySelector('.answers[aria-busy=false]'));
         const pairs: Record<string, string> = { abandon: '放弃', adequate: '充足的', reluctant: '不情愿的', reliable: '可靠的', maintain: '维持', obvious: '明显的' };
         const prompt = w.document.querySelector('#question-text')!.textContent!;
         const correct = pairs[prompt] || Object.keys(pairs).find(k => pairs[k] === prompt)!;
         const button = [...w.document.querySelectorAll<HTMLButtonElement>('.answer')].find(b => b.querySelector('span')!.textContent === correct)!;
         button.click();
         click(w, '[data-nav="books"]');
-        await new Promise(r => setTimeout(r, 100));
         assert.ok(w.document.querySelector('.quiz-top'), 'navigation must not replace DOM during answer commit');
         assert.equal(w.document.documentElement.dataset.page, 'quiz');
         assert.equal(w.document.querySelectorAll('#main h1#question-text').length, 1, 'saving leaves a single quiz stimulus');
-        await new Promise(r => setTimeout(r, 80));
+        await until(() => !!w.document.querySelector('.answers[aria-busy=false]') && !!w.document.querySelector('.quiz-top > span')?.textContent?.startsWith('2 /'));
         w.document.body.dispatchEvent(new w.KeyboardEvent('keydown', { key: ' ', bubbles: true }));
         await until(() => !!w.document.querySelector('#next'));
         assert.match(w.document.querySelector('#feedback')!.textContent!, /已加入复习/);
@@ -98,8 +95,7 @@ test('real application DOM import, double-start protection, keyboard and reload 
             await until(() => rw.document.querySelector('#toast')!.textContent === '设置已保存');
             click(rw, '[data-nav="home"]');
             click(rw, '[data-mode="quick"]');
-            await until(() => rw.document.querySelectorAll('.answer').length === 6);
-            await new Promise(r => setTimeout(r, 80));
+            await until(() => rw.document.querySelectorAll('.answers[aria-busy=false] .answer').length === 6);
             click(rw, '#pause');
             await until(() => !rw.document.querySelector<HTMLElement>('#pause-cover')!.hidden);
             await new Promise(r => setTimeout(r, 350));
@@ -108,11 +104,10 @@ test('real application DOM import, double-start protection, keyboard and reload 
             await until(() => !!rw.document.querySelector('#next'));
             assert.match(rw.document.querySelector('#feedback')!.textContent!, /没来得及答|超时/);
             rw.document.body.dispatchEvent(new rw.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-            await until(() => !rw.document.querySelector('#next'));
-            await new Promise(r => setTimeout(r, 120));
+            await until(() => !rw.document.querySelector('#next') && !!rw.document.querySelector('.answers[aria-busy=false]'));
             rw.document.body.dispatchEvent(new rw.KeyboardEvent('keydown', { key: '6', bubbles: true }));
             rw.document.body.dispatchEvent(new rw.KeyboardEvent('keydown', { key: '6', repeat: true, bubbles: true }));
-            await new Promise(r => setTimeout(r, 70));
+            await until(() => !!rw.document.querySelector('#next') || (!!rw.document.querySelector('.answers[aria-busy=false]') && !!rw.document.querySelector('.quiz-top > span')?.textContent?.startsWith('3 /')));
             click(rw, '#quit');
             await until(() => !!rw.document.querySelector('#resume'));
             assert.match(rw.document.querySelector('.resume')!.textContent!, /已答 2 题/);

@@ -8,6 +8,7 @@ import { FEEDBACK_STATUS_TEXT } from './uiLabels.ts';
 import { OUTPUT_TASK_ORDER, OUTPUT_TASK_TYPES, taskMeta } from './outputTask.ts';
 import { SUPPORT_LEVELS, supportLevelZh } from './outputScaffolding.ts';
 import { ERROR_LABELS } from './outputFeedback.ts';
+import { findWord } from './outputEvidence.ts';
 import type { RevisionComparison } from './outputRevision.ts';
 import { outputErrorSummary, type OutputAnalytics, type OutputErrorSummaryDays } from './outputAnalytics.ts';
 import type { TransferPlan } from './outputTransfer.ts';
@@ -143,10 +144,18 @@ export function outputSessionPage(input: SessionInput): string {
     const task = a.task!;
     const text = a.status === 'draft' || a.status === 'revised' ? (a.draftText ?? a.originalText) : (a.finalText || a.originalText);
     const fb = a.feedback ?? null;
+    const usage = task.targetWords.map(word => {
+        const evidence = a.productiveEvidence?.find(item => findWord(item.textSpan, word));
+        if (!findWord(text, word)) return `${word} · 未使用`;
+        const judgement = evidence?.correctness === 'correct' ? '用法通过检查' : evidence?.correctness === 'wrong' ? '需修正' : '已尝试，用法待核对';
+        const support = evidence?.independent ? '独立使用' : evidence?.assisted || (a.supportLevel ?? 0) > 0 ? '借助提示' : '';
+        return [word, judgement, support].filter(Boolean).join(' · ');
+    });
     return `${titleBlock('写作练习', taskMeta(task.taskType).zh, task.communicationGoal, `<button id="out-back" class="secondary">返回写作列表</button>`)}
     <div class="output-layout">
       <div class="output-writing-column"><section class="panel output-editor">
-        <div class="section-title"><h2>${esc(task.topic)}</h2><span class="subtle">${esc(srcLabel(task.sourceType))} · 建议 ${task.minWords}–${task.maxWords} 词</span></div>
+        <div class="section-title"><h2>${esc(task.topic)}</h2><span class="subtle">${esc(task.sourceLabel || srcLabel(task.sourceType))} · 建议 ${task.minWords}–${task.maxWords} 词</span></div>
+        ${task.targetWords.length ? `<p class="hint">可选用词：${esc(task.targetWords.join('、'))}</p>` : ''}
         <p class="hint">先写你的意思。不会的词可以绕开；写一句也可以提交。</p>
         <div class="output-draft">
           <div class="draft-bar"><label for="out-editor">英语草稿</label><small id="out-count">${countWords(text)} 词</small><small id="out-save-state" role="status" aria-live="polite">${input.saving ? '正在保存…' : '自动保存到本地'}</small></div>
@@ -179,6 +188,7 @@ export function outputSessionPage(input: SessionInput): string {
         <section class="panel" id="out-feedback-result" aria-busy="${!!input.feedbackPending}">
           <h2>反馈与批注</h2>
           ${fb ? feedbackBlock(fb, a, text) : '<p class="hint">写好后请求反馈。这里会列出原句、建议及其依据。</p>'}
+          ${usage.length && a.status === 'completed' ? `<ul class="plain-list">${usage.map(line => `<li>${esc(line)}</li>`).join('')}</ul>` : ''}
         </section>
         ${a.repair ? `<section class="panel"><div class="section-title"><h2>Communication Repair</h2></div>
           <p>你本来想说：${esc(a.repair.blockedExpression || a.repair.intendedMeaning)}</p>
