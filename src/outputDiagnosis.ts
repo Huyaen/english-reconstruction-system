@@ -1,10 +1,10 @@
 // —— Phase 9：确定性语言检查（不是语法引擎）——
-// 只做"能确定"的事：空文本、句末标点、重复词、超长句、括号不配对、明显缺谓语。
+// 只检查空文本、标点、重复词、句长等表面特征。
 // 所有启发式检查的 confidence ≤ 0.5，并明确标注 heuristic；不冒充 AI 诊断。
 import type { OutputErrorSpan, OutputFeedback, OutputTaskSpec } from './types.ts';
 import { countWords } from './outputTask.ts';
 export type LocalOutputFinding = {
-    key: 'sentence_punctuation' | 'repeated_word' | 'long_sentence_hint' | 'missing_predicate_hint' | 'sentence_capitalization';
+    key: 'sentence_punctuation' | 'repeated_word' | 'long_sentence_hint' | 'sentence_capitalization';
     source: 'deterministic' | 'heuristic';
     span: OutputErrorSpan;
 };
@@ -15,7 +15,6 @@ export interface LocalCheckResult {
     /** 是否做了"像语法引擎"的判断：这里永远是 false，用于 UI 文案 */
     authoritative: false;
 }
-const VERBISH = /\b(am|is|are|was|were|be|been|being|do|does|did|have|has|had|can|could|will|would|shall|should|may|might|must|go|goes|went|make|makes|made|take|took|see|saw|like|likes|want|wants|need|needs|think|thinks|know|knows|show|shows|explain|explains|carry|carried|keep|kept|give|gave|get|got|use|used|help|helped|say|said|tell|told|become|became|seem|seems|feel|felt|look|looks|find|found|live|lived|work|worked|come|came|go|going)\b/i;
 export function localChecks(text: string, spec?: OutputTaskSpec): LocalCheckResult {
     const raw = String(text ?? '');
     const findings: LocalOutputFinding[] = [];
@@ -59,19 +58,7 @@ export function localChecks(text: string, spec?: OutputTaskSpec): LocalCheckResu
     const close = (raw.match(/\)/g) ?? []).length;
     if (open !== close)
         notes.push('括号数量不配对，检查一下是否有哪一处没闭合。');
-    // 5) 明显缺谓语（启发式，置信度低）
-    for (const s of splitSentences(raw)) {
-        const w = countWords(s.text);
-        if (w >= 4 && !VERBISH.test(s.text)) {
-            add('missing_predicate_hint', 'heuristic', {
-                type: 'missing_predicate', original: s.text, proposed: '',
-                start: s.start, end: s.end,
-                explanation: '这句里没有找到常见动词；如果确实缺谓语，读者会不知道发生了什么（启发式判断）。',
-                severity: 'major', confidence: 0.4,
-            });
-        }
-    }
-    // 6) 首字母小写（只针对第一句）
+    // 5) 首字母小写（只针对第一句）
     const first = raw.trimStart();
     if (/^[a-z]/.test(first) && first.length > 2) {
         const at = raw.indexOf(first.charAt(0));

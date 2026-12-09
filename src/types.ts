@@ -630,6 +630,7 @@ export interface OutputAttempt {
     promptVersion?: string;
     aiGenerationId?: string | null;
     feedback?: OutputFeedback | null;
+    feedbackFailure?: OutputFeedbackFailure | null;
     revisions?: OutputRevisionRecord[];
     status?: OutputStatus;
     meaningPreserved?: boolean | null;
@@ -640,6 +641,12 @@ export interface OutputAttempt {
     completedAt?: number | null;
     /** 来源展示名（Phase 9；只用于 UI，不参与判分） */
     sourceLabel?: string;
+}
+export interface OutputFeedbackFailure {
+    stage: 'transport' | 'json' | 'contract' | 'quality';
+    issues: string[];
+    responseChars: number | null;
+    responseShape: unknown;
 }
 /** Communication Repair：用已知英语绕开不会的表达 */
 export interface OutputRepairRecord {

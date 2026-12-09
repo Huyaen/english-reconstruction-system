@@ -27,7 +27,7 @@ export function evidenceKey(attemptId: string, wordId: string): string {
  * 只有真正看过这段文字并给出判断的反馈，才能支撑“用对了”；
  * AI 不可用时的本地确定性检查（promptVersion=local@0）只查格式，不能给词义/用法背书。
  */
-function isQualifiedAssessment(feedback: OutputFeedback | null | undefined): boolean {
+function isQualifiedAssessment(feedback: OutputFeedback | null | undefined): feedback is OutputFeedback {
     return !!feedback && feedback.promptVersion !== 'local@0' && feedback.meaningAssessment !== 'unavailable';
 }
 /** 反馈条目是否指向这个目标词：id 或英文词都认（模型常回填英文词而不是 id） */
@@ -42,7 +42,8 @@ export function extractProductiveEvidence(input: ExtractInput): ProductiveEviden
     const now = input.now ?? Date.now();
     const text = String(input.text ?? '');
     const out: ProductiveEvidence[] = [];
-    const spans = input.feedback ? [...input.feedback.priorityIssues, ...input.feedback.corrections] : [];
+    const feedback = isQualifiedAssessment(input.feedback) ? input.feedback : null;
+    const spans = feedback ? [...feedback.priorityIssues, ...feedback.corrections] : [];
     const helped = input.independence.assisted || input.independence.copied;
     const independent = input.independence.independent && !helped;
     for (const w of input.words) {
@@ -52,8 +53,7 @@ export function extractProductiveEvidence(input: ExtractInput): ProductiveEviden
         const related = spans.filter(s => spanTargetsWord(s, w) || (s.type === 'vocabulary_choice' && s.original.toLowerCase().includes(w.en.toLowerCase())));
         const wrong = related.some(s => s.severity === 'blocking' || s.severity === 'major');
         const questionable = related.some(s => s.severity !== 'style' && s.severity !== 'major' && s.severity !== 'blocking');
-        const confirmed = isQualifiedAssessment(input.feedback)
-            && input.feedback?.confirmedTargetWords?.some(word => word.toLowerCase() === w.en.toLowerCase());
+        const confirmed = feedback?.confirmedTargetWords?.some(word => word.toLowerCase() === w.en.toLowerCase());
         const source: ProductiveEvidenceSource = input.transfer ? 'output_transfer'
             : input.delayed ? 'output_delayed'
                 : input.independence.copied ? 'output_copied'
@@ -203,7 +203,7 @@ export function candidateWeaknesses(attempt: OutputAttempt, now = Date.now()): C
     if ((attempt.supportLevel ?? 0) >= 3)
         out.push({ kind: 'support', refId: 'support', weight: 0.2, reason: `最近一次表达需要 L${attempt.supportLevel} 辅助`, at: now });
     const fb = attempt.feedback;
-    if (!fb)
+    if (!isQualifiedAssessment(fb))
         return out;
     for (const id of fb.grammarConceptIds)
         out.push({ kind: 'grammar', refId: id, weight: 0.3, reason: 'AI 疑似语法错误（未验证）', at: now });

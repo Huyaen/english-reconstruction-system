@@ -84,7 +84,7 @@ export function outputHubPage(input: OutputHubInput): string {
 const ERROR_SUMMARY_LABELS = {
     ...ERROR_LABELS,
     sentence_punctuation: '句末标点', repeated_word: '相邻重复词', sentence_capitalization: '句首大写',
-    long_sentence_hint: '句子可能过长', missing_predicate_hint: '谓语可能需要复核',
+    long_sentence_hint: '句子可能过长',
 };
 const ERROR_SUMMARY_SOURCES = {
     ai: '通过质量门的 AI', deterministic: '本地规则', heuristic: '启发式提示',

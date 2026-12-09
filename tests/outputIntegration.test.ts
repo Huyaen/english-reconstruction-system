@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import 'fake-indexeddb/auto';
 import { emptyData, backup, validateBackup } from '../src/db.ts';
 import { selectOutputTasks, suggestedTypeFor } from '../src/outputSelection.ts';
-import { handoutFromInput } from '../src/outputActions.ts';
+import { handoutFromInput, requestOutputFeedback } from '../src/outputActions.ts';
+import { normalizeAIConfig } from '../src/aiProvider.ts';
 import { outputAnalytics } from '../src/outputAnalytics.ts';
 import { buildTaskSpec } from '../src/outputTask.ts';
 import { createDailyPlan, planMinutes } from '../src/planner.ts';
@@ -164,4 +165,32 @@ test('Store：并发写只允许一个 revision 前进，旧 revision 返回 sta
     const fresh = await getAttempt(a.id);
     assert.equal(fresh?.draftText, 'one');
     assert.equal(fresh?.revision, 2);
+});
+test('写作诊断失败只保存脱敏字段，不写入评估分数', async () => {
+    const text = 'Rising temperatures affect sea level.';
+    const task = buildTaskSpec({ taskType: 'one_sentence', topic: 'climate', sourceType: 'free', now: NOW });
+    const attempt: OutputAttempt = {
+        id: 'privacy-rejection-fixture', prompt: 'p', sourceType: 'free', sourceId: '', originalText: text,
+        meaningEvidence: null, grammarEvidence: null, vocabularyEvidence: null, coherenceEvidence: null,
+        repairAbility: null, corrections: [], upgradeSuggestion: '', wordCount: 5, aiEval: null, createdAt: NOW,
+        task, status: 'submitted', revision: 1,
+    };
+    await createAttemptRecord(attempt);
+    const forbidden = 'private sentence and token copied from provider';
+    const result = await requestOutputFeedback(attempt.id, 1, {
+        data: data(), cfg: normalizeAIConfig({
+            endpoint: 'https://example.test/v1', model: 'fixture', key: 'fixture', structuredMode: 'json_object', maxRetries: 0,
+        }),
+        deps: { fetchImpl: async () => Response.json({ choices: [{ message: {
+            content: JSON.stringify({ strengths: [forbidden], [forbidden]: forbidden }),
+        } }] }) },
+    });
+    assert.equal(result.ok && result.value.aiUsed, false);
+    const saved = await getAttempt(attempt.id);
+    assert.equal(saved?.feedbackStatus, 'invalid');
+    assert.equal(saved?.meaningEvidence, null);
+    assert.equal(saved?.grammarEvidence, null);
+    assert.equal(saved?.feedbackFailure?.stage, 'contract');
+    assert.match(saved?.feedbackFailure?.issues.join(' ') ?? '', /confirmedTargetWords/);
+    assert.ok(!JSON.stringify(saved).includes(forbidden));
 });

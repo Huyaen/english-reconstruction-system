@@ -224,7 +224,7 @@ async function requestFeedback(id: string, expectedRevision: number | undefined,
         taskType: spec.taskType,
         topic: spec.topic,
         communicationGoal: spec.communicationGoal,
-        targetWords: spec.targetWords,
+        targetWords,
         targetGrammar: spec.targetGrammar,
         scope,
         materialExcerpt: opts.materialText ? materialExcerptOf({ passageText: opts.materialText }) : '',
@@ -236,8 +236,12 @@ async function requestFeedback(id: string, expectedRevision: number | undefined,
     if (!res.ok) {
         if (res.error.code === 'busy' || res.error.code === 'budget-exceeded') return { ok: false, message: res.error.message };
         const local = localChecks(text, spec);
-        const feedback = buildUnavailableFeedback(ctx, local.spans, `AI 反馈失败（${res.error.code}）：${res.error.message}。原文与你的修改都已保存，可以稍后重试。`);
-        const saved = await updateAttempt(id, savedRevision, cur => ({ ...cur, feedback, feedbackStatus: 'invalid', feedbackSource: 'none', updatedAt: now }));
+        const reason = res.firstFailure?.issues[0] ?? res.error.code;
+        const feedback = buildUnavailableFeedback(ctx, local.spans, `AI 反馈未通过（${reason}）。原文与你的修改都已保存，可以稍后重试。`);
+        const saved = await updateAttempt(id, savedRevision, cur => ({
+            ...cur, feedback, feedbackFailure: res.firstFailure, feedbackStatus: 'invalid', feedbackSource: 'none',
+            meaningBasis: 'unknown', meaningEvidence: null, grammarEvidence: null, aiGenerationId: null, promptVersion: 'local@0', updatedAt: now,
+        }));
         return saved.ok
             ? { ok: true, value: { attempt: saved.attempt, feedback, aiUsed: false, reused: false, message: feedback.uncertainty } }
             : { ok: false, message: saved.message };
@@ -248,6 +252,7 @@ async function requestFeedback(id: string, expectedRevision: number | undefined,
     const saved = await updateAttempt(id, savedRevision, cur => ({
         ...cur,
         feedback: res.feedback,
+        feedbackFailure: res.firstFailure ?? null,
         feedbackStatus: 'ai',
         feedbackSource: 'ai',
         sourceProvenance: res.feedback.sourceProvenance,

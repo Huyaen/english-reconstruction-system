@@ -93,7 +93,7 @@ test('本地自然日范围包含起始日零点，旧任务的重评时间不�
 
 test('真实本地规则、启发式、自述和无法评估分开，排除模拟和无效反馈', () => {
     const data = emptyData();
-    const genuine = attempt('local', 'Several unusually bright blue lamps');
+    const genuine = attempt('local', `Several unusually bright blue lamps ${'stood by the road '.repeat(12).trim()}`);
     data.outputAttempts.push(
         { ...genuine, repair: { intendedMeaning: '那儿有几盏蓝灯', userAlternative: genuine.originalText, blockedExpression: '', supportLevel: 0, meaningPreserved: null, evidenceBasis: 'self_reported', evaluatorConfidence: 0.4, source: 'user', at: NOW } },
         attempt('mock', 'mock mock', { feedbackSource: 'mock' }),
@@ -113,7 +113,7 @@ test('真实本地规则、启发式、自述和无法评估分开，排除模�
     assert.equal(summary.coverage.selfReported, 1);
     assert.equal(summary.coverage.unassessable, 5);
     assert.equal(summary.coverage.mockExcluded, 1);
-    assert.deepEqual(summary.categories.map(c => [c.key, c.source]), [['sentence_punctuation', 'deterministic'], ['missing_predicate_hint', 'heuristic']]);
+    assert.deepEqual(summary.categories.map(c => [c.key, c.source]), [['sentence_punctuation', 'deterministic'], ['long_sentence_hint', 'heuristic']]);
     assert.deepEqual(summary.recommendations, []);
 });
 
