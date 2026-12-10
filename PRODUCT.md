@@ -1,7 +1,7 @@
 # PRODUCT.md · 词间（English Reconstruction System V2）
 
 > 行为契约。它定义**这个产品是什么、每天怎么运转、哪些东西不能被界面改动破坏**。
-> 视觉与动效的参数在 `DESIGN.md`；模块细节的权威来源是 `PROJECT_SPEC.md`（3089 行）。
+> 视觉与动效的参数在 `DESIGN.md`；模块细节的权威来源是 `PROJECT_SPEC.md`。
 > 本文件与 `PROJECT_SPEC.md` 冲突时，以 spec 为准；与旧版 PRODUCT.md（只写"到期记忆训练"）冲突时，以本文件为准。
 
 ---
@@ -85,14 +85,14 @@ Today 不是功能入口页，是**今天的执行面板**。首屏必须在不�
 
 任何一条被破坏都是回归缺陷，不是设计取舍：
 
-1. **DB v7** 结构与迁移路径不变。
+1. **DB9** 为 v1.6.0 当前结构，保留备份、恢复及既有迁移路径。
 2. **FSRS / Adaptive Spaced Repetition** 的调度逻辑与参数来源不变；界面不得改调度结果。
 3. **Task Executor**：`startPlanTask / completePlanTask / skip / delay / replace` 的语义与写入不变。
 4. **Daily Planner**：预算、状态、到期优先级、空状态判定不变。
 5. **Reading Evidence / Output Quant** 的写入字段不变。
 6. **PWA**：离线可用、安装、更新提示、SW 版本策略不变。
 7. **Backup / Restore**：导出导入格式不变，导入必须可逆。
-8. **Origin Isolation**：不引入跨源请求；学习数据不外发。
+8. **Origin Isolation**：不同地址的学习库独立。AI 仅在配置并触发后将任务所需内容发给指定服务，学习库保留在本地。
 9. **输入可靠性**：作文与答题输入的光标、选区、自动保存不受任何装饰动效影响。
 10. **键盘可达**：主要动作可聚焦、焦点环可见、Tab 顺序符合阅读顺序。
 11. **Reduced Motion**：`prefers-reduced-motion: reduce` 下信息完整、功能可用。

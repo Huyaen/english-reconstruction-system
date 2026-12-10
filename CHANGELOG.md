@@ -1,6 +1,18 @@
 # 变更记录
 
-## v1.5.1
+## v1.6.0「墨序」 · 2026-12-10
+
+- 界面采用墨序的森林绿导航、暖纸工作区、编辑式排版和独立深色主题。
+- 五能力路线共享目标词、语法、材料和证据。错题影响未开始任务，已开始任务的目标与材料版本冻结。Mini Unit 保留 Build、Strengthen、Transfer 的跨日依据。
+- Excel 导入可选工作表、表头及中英词性字段，分别汇报冗余、同词多义合并和格式问题。经授权的原书工作簿在隔离验收中从 4,781 行得到 4,716 个英文键，释义和词性逐行核对。该词书不随项目发布。
+- 真实音频复盘可以承接同源写作，空白听力自评保留为空。AI 写作协议 `output.diagnose@1.0.4` 逐词确认真实用法并区分正确、独立和待核对。
+- 保持 IndexedDB DB9、FSRS 调度和原启动入口。隔离 Edge 验证 DB9 恢复、真实音频播放、独立写作和 Mini Unit 模拟跨日流程。
+- 冻结候选 `9a62985` 的 Node 22／24 本机各 591 项回归通过。两版 CI、构建一致性及生产测试钩子隔离检查通过。最终候选的既有 DeepSeek 写作验收通过（1,713 tokens）。
+- 独立只读审计为 **BLOCKED**，项目所有者授权它作为本次发布的非阻塞项。完整路线需要材料，AI 需要有效配置，长期学习效果仍待验证。保留 `v1.5.1` 回滚点。
+
+[正式 Release](https://github.com/Huyaen/english-reconstruction-system/releases/tag/v1.6.0) · [PR #12](https://github.com/Huyaen/english-reconstruction-system/pull/12) · [Node 22／24 CI](https://github.com/Huyaen/english-reconstruction-system/actions/runs/48314367446) · [已知限制](docs/known-limitations.md)
+
+## v1.5.1 · 2026-11-23
 
 - 自动备份可由词间启动器写入用户一次性确认的目录。继续支持浏览器授权和手动导出。
 - 定向训练根据实际的词义混淆和阅读错题选材。AI 阅读题在独立作答后给出解析，并保留练习结果。

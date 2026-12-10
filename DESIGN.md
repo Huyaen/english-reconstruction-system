@@ -3,6 +3,7 @@ version: alpha
 name: 墨序 · Ink & Type Studio
 description: 词间的编辑式语言学习工作台
 colors:
+  primary: '#203E34'
   canvas: '#F4F0E8'
   paper: '#FDF9F0'
   text: '#242824'
@@ -23,6 +24,14 @@ colors:
   warningDark: '#F0C97A'
   errorDark: '#FFB3A5'
   aiEvidenceDark: '#9DCBDA'
+typography:
+  title:
+    fontFamily: 'Noto Serif CJK SC, Songti SC, STSong, SimSun, serif'
+    fontWeight: 400
+  reading:
+    fontFamily: 'Charter, Iowan Old Style, Palatino Linotype, Georgia, serif'
+    fontSize: 1.3125rem
+    lineHeight: 1.8
 spacing:
   xs: 4px
   sm: 8px
@@ -64,3 +73,7 @@ spacing:
 ## 数据边界
 
 UI 不推断额外的分数和掌握率，不改变作答、调度、证据、成本和备份状态的数据来源。DB9、词条 ID、DeepSeek 和备份服务均沿用原流程。正式环境发布前验证真实备份，浏览器测试使用隔离地址和数据库。
+
+## GitHub 产品展示
+
+封面沿用森林绿、暖纸白、墨黑和黄铜刻线。中英文采用各自的系统衬线回退，书脊与两栏活页建立视觉层次。浅色与深色使用独立 SVG。截图统一以实际正式构建、隔离数据和同一桌面视口呈现。素材在 [docs/assets](docs/assets)，页面样张见 [产品展示](docs/showcase.md)。

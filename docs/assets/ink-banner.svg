@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="390" viewBox="0 0 1200 390" role="img" aria-labelledby="title description">
+<title id="title">词间 · 墨序</title><desc id="description">Ink &amp; Type Studio。深绿书脊与两页纸，呈现从回忆到理解再到表达的学习顺序。</desc><defs><style>.cn{font-family:"Noto Serif CJK SC",STSong,SimSun,serif}.en{font-family:Georgia,serif}.ui{font-family:"Segoe UI","Noto Sans SC",sans-serif}</style></defs>
+<rect width="1200" height="390" fill="#F4F0E8"/>
+<path d="M30 27H1170V363H30Z" fill="#FDF9F0" stroke="#CABFAE"/>
+<path d="M30 27H680V363H30Z" fill="#203E34"/>
+<path d="M51 48H663V343H51Z" fill="none" stroke="#557267"/>
+<path d="M87 94v203" stroke="#E2C18A" stroke-width="2"/>
+<text x="110" y="106" class="en" fill="#E2C18A" font-size="21" letter-spacing="4">CIJIAN</text>
+<text x="105" y="218" class="cn" fill="#FFF9ED" font-size="87">词间 · 墨序</text>
+<text x="111" y="284" class="en" fill="#F4F0E8" font-size="30" font-style="italic">Ink &amp; Type Studio</text>
+<path d="M723 93H1127M723 298H1127" fill="none" stroke="#CABFAE"/>
+<path d="M926 115V278" fill="none" stroke="#CABFAE"/>
+<text x="742" y="161" class="en" fill="#242824" font-size="36" font-style="italic">recall</text>
+<text x="742" y="205" class="en" fill="#242824" font-size="36" font-style="italic">understand</text>
+<text x="742" y="249" class="en" fill="#765725" font-size="36" font-style="italic">express</text>
+<text x="949" y="161" class="cn" fill="#242824" font-size="23">主动回忆</text>
+<text x="949" y="205" class="cn" fill="#242824" font-size="23">读懂句意</text>
+<text x="949" y="249" class="cn" fill="#242824" font-size="23">独立表达</text>
+</svg>
