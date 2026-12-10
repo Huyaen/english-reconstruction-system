@@ -1,6 +1,8 @@
 # English Reconstruction System V2
 ## PROJECT_SPEC — 个人英语习得与能力重构系统完整产品规格
 
+> 本文件保留原始产品规格。v1.6.0 的运行要求、界面路径、存储版本和已验收范围见 [现行使用文档](docs/README.md)。
+
 
 > 本文件是项目的长期固定产品真相（source of truth）。
 > 除非用户明确修改需求，否则 Agent 不得在换模型、换会话、恢复任务或重构时擅自改变这里已经确认的产品原则。
