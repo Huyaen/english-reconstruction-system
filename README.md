@@ -48,3 +48,9 @@
 首次使用要准备阅读和真实输入材料。缺少材料时，计划会提示缺口。AI 生成与模型诊断需要自行配置服务、模型和密钥。[已知限制](docs/known-limitations.md) · [变更记录](CHANGELOG.md)
 
 **技术栈**　TypeScript、Vite、IndexedDB、Service Worker / PWA、Node.js 本地服务、ts-fsrs、SheetJS、Tesseract.js。[系统架构](docs/architecture.md) · [开发指南](docs/development.md)
+
+## 开源许可 / License
+
+本项目由 Huyaen 有权授权的原创软件源代码按 [MIT 许可证](LICENSE) 开放。MIT 许可不改变第三方依赖、构建产物中的第三方代码、词库、教材、媒体素材、标识等的既有权利或许可；这些内容仍适用各自的授权。用户导入的学习材料与个人数据不属于本项目的开源授权范围。
+
+The original software source code that Huyaen has the right to license is released under the [MIT License](LICENSE). Third-party software and other materials retain their own licenses and rights; user-provided learning materials and personal data are not licensed by this repository. See [package-lock.json](package-lock.json) for dependency license metadata.
